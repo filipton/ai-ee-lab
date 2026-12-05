@@ -1,0 +1,34 @@
+---
+name: ai-ee-lab
+description: "The user's ai-ee-lab repo of AI-first command-line tools for lab instruments ({{REPO}}). Use when the user wants to control, automate, read or log a lab instrument (multimeter, oscilloscope, power supply, PSU, electronic load, signal generator, logic analyzer, LCR meter, thermometer, any USB/serial bench device), asks which bench tools exist, or wants a new CLI tool or driver for an instrument: new tools are built in this repo from its template and conventions."
+---
+
+# ai-ee-lab: AI-first lab instrument tools
+
+Repo: `{{REPO}}`. Every tool is a CLI on PATH that drives one instrument and is built for
+agents: `<tool> guide` (agent manual), `<tool> -j commands` (JSON spec), examples in every
+`<tool> <command> -h`, `-j` JSON output everywhere.
+
+## Installed tools
+
+{{TOOLS}}
+
+To use one: run `<tool> guide` first, then always call it with `-j`.
+
+## Building a tool for a new instrument
+
+Do not write a one-off script: build it as a tool in this repo so every agent can reuse it.
+
+1. Read `{{REPO}}/AGENTS.md` and `{{REPO}}/docs/CONVENTIONS.md`.
+2. Pick a short free name (`command -v <name>` must be empty), then
+   `{{REPO}}/scripts/new-tool.sh <name> "one-line description"`.
+3. Edit `tools/<name>/<name>`: search for `TODO`. Set the USB IDs / identify command and
+   implement the protocol; probe the device first with `<name> raw ... -v`. Keep `EXAMPLES`,
+   `AGENT_GUIDE` and `SKILL_DESCRIPTION` in sync with the commands.
+4. Fill in `tools/<name>/README.md`; add the tool to the table in `{{REPO}}/README.md`.
+5. `{{REPO}}/install.sh <name>`: links it into ~/.local/bin and installs its skill.
+6. Test on the real instrument: `find`, `info`, each command, `-j` output, a short `log`,
+   Ctrl+C during a log, unplugged device. Record what was tested in the README.
+
+Safety: anything that energises an output, changes firmware/calibration or deletes data needs
+an explicit flag and must be listed under Safety in the tool's guide.

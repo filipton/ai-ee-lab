@@ -1,0 +1,206 @@
+# zt — ZOYI ZT-703S (OpenOSC) from the command line
+
+`zt` controls a ZOYI ZT-703S scopemeter running the [OpenOSC](https://github.com/bve/OpenOSC)
+firmware over USB, without any GUI: multimeter readings and logging, scope measurements,
+waveform capture and recording, scope settings, screenshots, FFT, the signal generator, files
+on the meter, the protocol decoder, and raw SCPI.
+
+It finds the meter by itself, switches between the scope and multimeter screens when a command
+needs it, and prints plain text or JSON (`-j`), so it works for people, scripts and AI agents.
+
+| | |
+|---|---|
+| Device | ZOYI ZT-703S (should also work on the ZT-706S and clones such as ANENG AOS03) |
+| Firmware | OpenOSC; tested with 0.23.17 (needs 0.21.9+ for waveform frames, 0.22.10+ for some features) |
+| Link | USB CDC serial `/dev/ttyACM*`, USB ID `0483:572a`, manufacturer `OpenOSC` |
+| Language | Python 3, one file; needs `pyserial` (Pillow optional, for PNG screenshots) |
+| Status | Tested against real hardware on 2026-12-05 (see [Tested](#tested)) |
+
+## Install
+
+```sh
+cd ~/projects/ai-ee-lab && ./install.sh zt
+```
+
+On the meter: **Settings → Files & USB → USB controller: Enabled**, and **Settings → Device →
+Performance → Run mode: 200/100**. USB data is switched off in the faster 280/140 and 360/90
+modes. Plug it straight into the PC, not through a hub.
+
+## Quick start
+
+```sh
+zt find                              # is the meter on USB?
+zt info                              # firmware, mode, capabilities
+zt dmm                               # 3.911 V  [DC volts]
+zt dmm -f res                        # switch to resistance, then read (OL = open)
+zt log -d 10m -i 0.5 -o volts.csv    # multimeter log for 10 minutes + summary
+zt meas                              # scope: freq, Vpp, RMS, mean, min, max, duty
+zt wave -o cap.csv                   # one waveform (both channels) to CSV
+zt shot screen.png                   # screenshot of the meter's display
+```
+
+## Commands
+
+### General
+
+| Command | What it does |
+|---|---|
+| `zt guide` | Manual for AI agents: first steps, workflows, JSON fields, gotchas, safety |
+| `zt commands` | Every command with examples; `zt -j commands` = full machine-readable spec |
+| `zt skill` | The Claude Code `SKILL.md` for zt (installed by `install.sh`) |
+| `zt find` | List OpenOSC meters on USB (no connection) |
+| `zt info` | Port, serial number, firmware, mode, `SYST:CAP?` capabilities |
+| `zt mode [scope\|dmm\|gen]` | Show or change the screen. Scope ↔ multimeter re-connects USB; `zt` waits for it |
+| `zt scpi CMD [CMD ...]` | Raw SCPI. Queries (ending in `?`) print the reply, commands print `ok` or the error. Binary replies: `--raw-out FILE` |
+
+### Multimeter (switches to the multimeter screen if needed)
+
+| Command | What it does |
+|---|---|
+| `zt dmm` | One reading |
+| `zt dmm -f FUNC` | Select a function first, wait for a settled reading |
+| `zt dmm -r auto\|N` | Auto range or range index N (`--ranges` lists them) |
+| `zt dmm --hold on --rel off` | HOLD / relative |
+| `zt dmm-stats [--reset]` | The meter's own count/min/max/avg |
+| `zt log` | Log readings: `-d 10m` duration (default until Ctrl+C), `-i 0.5` interval, `-o file.csv`, `-f FUNC`, `-n N` readings, `-q` quiet, `--all` keep repeats |
+
+Functions: `vdc vac mvdc mvac adc aac madc maac res cap cont diode temp`
+(aliases: `v dcv acv mv a ma ohm r c beep d t`). Values are SI: volts, amps, ohms, farads, °C.
+The meter produces about 3 readings per second; `log` records each new reading once.
+
+### Oscilloscope (switches to the scope screen if needed)
+
+| Command | What it does |
+|---|---|
+| `zt meas [-c 1\|2\|1,2] [--rec]` | Measurements per channel (screen window, or the whole record with `--rec`) |
+| `zt meas-log -d 1h -i 5 -o m.csv` | Log measurements; `--field vpp` picks the summary field |
+| `zt wave -o cap.csv` | Waveform of the enabled channels, 4000 points (decimated) |
+| `zt wave --full` | Every sample of the record |
+| `zt wave --peak` | Min/max decimation, keeps narrow glitches |
+| `zt wave --envelope 1000` | Min/max envelope of the whole record in 1000 buckets |
+| `zt wave --single [--trigger-timeout 30s] [--resume]` | Arm a single capture, wait for the trigger, read it |
+| `zt record -o DIR -d 60 -i 2` | A waveform every 2 s into `DIR/frame_00001.csv …` + `DIR/index.jsonl` |
+| `zt record -o DIR --single -n 20` | Save the next 20 triggered captures |
+| `zt scope run\|stop\|single\|force\|auto` | Capture control (`auto` = Auto Setup) |
+| `zt scope status` | Trigger state, sweep, sample rate, counters |
+| `zt scope settings` | Timebase, trigger, memory depth, per-channel settings |
+| `zt scope set ...` | Change settings (below) |
+| `zt fft [-o fft.csv] [--top 5]` | The spectrum of the scope's FFT view (turn FFT on at the meter first) |
+| `zt decode [--proto UART] [--data] [-o dec.csv]` | Protocol decoder state and decoded events |
+
+`zt scope set` options: `--tdiv 1ms`, `--toffs 2ms`, `--on1 on|off`, `--vdiv1 500mV`,
+`--offs1 0.2`, `--coup1 DC|AC|GND`, `--probe1 10` (same with `2` for CH2),
+`--trig-src 1|2`, `--trig-level 1.2`, `--trig-slope POS|NEG`, `--trig-sweep AUTO|NORM|SING`,
+`--trig-pos 25`, `--mdep 16k`, `--roll on|off`. Numbers accept SI suffixes (`500mV`, `1ms`, `16k`).
+
+### Other
+
+| Command | What it does |
+|---|---|
+| `zt shot [file.png]` | Screenshot (320×240; PNG needs Pillow, otherwise BMP) |
+| `zt gen [--func SIN\|SQU\|TRI\|HALF\|POS\|RAMP\|ARB] [--freq 1k] [--duty 50] [--on\|--off]` | Signal generator. The output only turns on with an explicit `--on` |
+| `zt files [SCREENSHOTS\|LOGS\|CAPTURES\|DECODE\|FRA]` | Files stored on the meter |
+| `zt pull FOLDER/FILE [dest]` | Download one of them |
+
+### Global options
+
+| Option | |
+|---|---|
+| `-j, --json` | JSON output: one object per line; errors as `{"error": "..."}` |
+| `-p, --port /dev/ttyACM0` | Skip auto-detection (env `ZT_PORT`) |
+| `-s, --serial SN` | Pick one of several meters by USB serial (env `ZT_SERIAL`) |
+| `--no-switch` | Fail instead of changing between scope and multimeter mode |
+| `-v, --verbose` | Print SCPI traffic to stderr |
+| `--timeout 10` | Reply timeout in seconds |
+
+Durations: `30`, `30s`, `10m`, `2h`, `1h30m`. Exit code 0 = success, 1 = error (message on stderr,
+or JSON on stdout with `-j`), 2 = a settings command was partly refused.
+
+## Output formats
+
+`zt -j dmm`
+```json
+{"time": "2026-12-05T15:58:09.582+01:00", "func": "vdc", "value": 3.905, "unit": "V",
+ "status": "ok", "range": 2, "auto_range": true, "hold": false, "rel": false, "seq": 745, "t_us": 299299000}
+```
+`status` is `ok`, `overload` (shown as OL; `value` is null) or `no_reading`.
+
+`zt log -o f.csv` columns: `time, elapsed_s, func, value, unit, status, range, auto_range, hold, rel, seq`.
+With `-j` it prints one reading per line and ends with
+`{"summary": {"count", "invalid", "min", "max", "mean", "stdev", "first", "last", "pk_pk", "func", "unit", "duration_s", "rows", "file"}}`.
+
+`zt -j meas` → `{"time": ..., "ch1": {...}, "ch2": {...}}` with per channel:
+`freq_hz, vpp, rms, period_s, mean, min, max, ac_rms, duty_pct, rising_edges, counter_hz,
+amplitude, top, bottom, clipped, freq_source` (null when not measurable).
+
+`zt wave -o f.csv` columns: `t_s, ch1_v, ch2_v` (envelope: `t_s, ch1_min_v, ch1_max_v, ...`).
+`zt -j wave` prints a summary per channel (`points, dt_s, span_s, t0_s, vmin, vmax, vmean`);
+add `--data` to include the samples.
+
+`zt record` writes one CSV per frame and `index.jsonl` with the same summary per frame.
+
+## Recipes
+
+```sh
+# How stable is a supply rail over an hour?
+zt log -f vdc -d 1h -i 1 -o rail.csv
+
+# Agent-friendly: one JSON reading, parse "value"
+zt -j dmm | jq .value
+
+# Capture the next glitch below 3.0 V on CH1
+zt scope set --trig-src 1 --trig-slope NEG --trig-level 3.0 --tdiv 100us
+zt wave --single --peak --trigger-timeout 10m -o glitch.csv
+
+# Frequency of a PWM signal every 10 s for 30 minutes
+zt meas-log -c 1 -i 10 -d 30m --field freq_hz -o pwm.csv
+
+# Fast transfers: lower the memory depth
+zt scope set --mdep 16k
+```
+
+## How it works
+
+- Finds `/dev/ttyACM*` with USB ID `0483:572a` and manufacturer `OpenOSC`, opens it exclusively,
+  and checks `*IDN?` (`OpenOSC,<profile>,<serial>,<version>`). Profile `DS1052` = scope screen,
+  `XDM1041` = multimeter screen.
+- Multimeter: `CONF:*` selects the function; readings come from `SYST:DMM:RES?`
+  (function code, value, status, range, auto, hold, rel, sequence, timestamp).
+- Scope: settings via `ACQ:SETT?` / `ACQ:STAT?`; measurements via `WAV:SNAP` + `WAV:MEAS?`;
+  waveforms via `WAV:FRAM?` / `WAV:ENV?` (one binary block for all channels).
+  Volts = `(byte − yorig − yref) × yinc` from the preamble.
+- Screenshots via `DISP:DATA?` (BMP block).
+- If USB drops during a log or recording, `zt` reconnects and continues.
+
+The SCPI reference is in the OpenOSC wiki (*SCPI Reference*) and `docs/SCPI_DESKTOP.md` in
+the OpenOSC repository; offline copies are in `~/zt703s-firmware/docs/`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `no OpenOSC meter found` | Meter on and running OpenOSC (not Recovery)? USB controller *Enabled*, run mode *200/100*? Try another cable/port |
+| `... is in use by another program` | Close zoyi_gui, the OpenOSC Panel browser tab or another `zt` |
+| Frequent disconnects, `error -71` in `journalctl -k` | Cable or connector. Avoid hubs |
+| `meas` shows `--` for frequency | No periodic signal in the window; widen `--tdiv` or check the trigger |
+| `wave --single` times out | No trigger: check source, level and slope (`zt scope settings`) |
+| `fft` fails | Turn the FFT view on at the meter (Analyze → Display → FFT) |
+| Slow `wave`/`record` | Lower the memory depth (`zt scope set --mdep 16k`) or use `--points` |
+
+## Safety
+
+The USB port is **not isolated** from the probe inputs: probe ground is connected to the PC's
+ground. Never measure mains or floating circuits while the meter is plugged into the PC. The
+generator output never turns on unless `zt gen --on` is given.
+
+## Tested
+
+Against a ZT-703S with OpenOSC 0.23.17: `find`, `info`, `mode` both ways, `dmm` with function
+changes, `log`, `dmm-stats`, `meas`, `meas-log`, `wave` (decimated, `--full`, `--envelope`,
+`--single` timeout), `record`, `scope set/status/settings/run`, `shot`, `gen` (status only),
+`files`, `scpi`. Not yet tested: `fft`, `decode`, `pull`, `gen --on`, `scope auto`.
+
+## Recovery / firmware notes
+
+Hold **F2** at power-on (or `zt scpi SYST:REC`) for OpenOSC Recovery; hold **F1** for the stock
+updater. Original firmware for reverting: `~/zt703s-firmware/stock/ZOYI-703S-FW-V1.6.27.ZTK`.

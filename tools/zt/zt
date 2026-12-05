@@ -1,0 +1,1595 @@
+#!/usr/bin/env python3
+"""zt - headless command-line control for a ZOYI ZT-703S running OpenOSC.
+
+Finds the meter on USB by itself, switches screens when a command needs it,
+and prints plain text (or JSON with -j) so scripts and agents can use it.
+
+Examples
+  zt find                              list connected OpenOSC meters
+  zt info                              firmware, capabilities, mode
+  zt dmm                               one multimeter reading
+  zt dmm -f vac                        switch to AC volts, then read
+  zt log -d 10m -i 0.5 -o volts.csv    log the multimeter for 10 minutes
+  zt meas                              scope measurements (freq, Vpp, RMS ...)
+  zt meas-log -d 1h -i 5 -o meas.csv   log scope measurements
+  zt wave -o cap.csv                   one waveform (both channels) to CSV
+  zt record -d 60 -i 2 -o caps/        save a waveform every 2 s for 60 s
+  zt scope set --tdiv 1ms --vdiv1 500mV --trig-level 1.2
+  zt scope single                      arm a single capture
+  zt shot screen.png                   screenshot of the meter's display
+  zt gen --func SQU --freq 1k --on     signal generator
+  zt scpi "TRIG:STAT?"                 any raw SCPI command
+
+AI agents: start with 'zt guide' (workflows, JSON fields, safety) and 'zt -j commands'
+(every command and option as JSON). Add -j to any command for JSON output.
+Run 'zt <command> -h' for the options and examples of each command.
+"""
+import argparse
+import csv
+import io
+import json
+import math
+import os
+import re
+import signal
+import struct
+import sys
+import time
+from datetime import datetime, timezone
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:  # pragma: no cover
+    sys.exit("zt needs pyserial: pacman -S python-pyserial (or pip install pyserial)")
+
+VID, PID = 0x0483, 0x572A
+BAUD = 115200
+
+# ---------------------------------------------------------------- helpers
+
+SI = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0,
+      "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}
+
+
+def si(text):
+    """'1ms' -> 0.001, '500mV' -> 0.5, '2k' -> 2000, '10' -> 10.0"""
+    if isinstance(text, (int, float)):
+        return float(text)
+    t = str(text).strip()
+    m = re.fullmatch(r"([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?)\s*([pnuµmkKMG]?)"
+                     r"(s|S|V|v|Hz|hz|A|a|Ohm|ohm|F|f|pts|%)?", t)
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    num, pre, _unit = m.groups()
+    return float(num) * SI[pre]
+
+
+def duration(text):
+    """'90' / '90s' / '10m' / '2h' / '1h30m' -> seconds"""
+    t = str(text).strip().lower()
+    if re.fullmatch(r"[0-9]*\.?[0-9]+", t):
+        return float(t)
+    total, pos = 0.0, 0
+    for m in re.finditer(r"([0-9]*\.?[0-9]+)\s*(ms|s|m|h|d)", t):
+        if m.start() != pos:
+            break
+        total += float(m.group(1)) * {"ms": 1e-3, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+        pos = m.end()
+    if pos != len(t) or pos == 0:
+        raise argparse.ArgumentTypeError(f"not a duration: {text!r} (use e.g. 30s, 10m, 2h)")
+    return total
+
+
+def fnum(s):
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(v) else v
+
+
+def eng(v, unit="", digits=4):
+    """1.2345e-3, 'V' -> '1.2345 mV'"""
+    if v is None:
+        return "--"
+    if v == 0:
+        return f"0 {unit}".strip()
+    for exp, pre in ((1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"),
+                     (1e-6, "µ"), (1e-9, "n"), (1e-12, "p")):
+        if abs(v) >= exp * 0.9999:
+            return f"{v / exp:.{digits}g} {pre}{unit}".strip()
+    return f"{v:.{digits}g} {unit}".strip()
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
+
+
+def emit(args, data, text=None):
+    """Print JSON with -j, otherwise human text (or a key: value dump)."""
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    elif text is not None:
+        print(text)
+    elif isinstance(data, dict):
+        w = max((len(k) for k in data), default=0)
+        for k, v in data.items():
+            print(f"{k:<{w}}  {v}")
+    else:
+        print(data)
+
+
+class ZtError(Exception):
+    pass
+
+
+class Stop:
+    """Ctrl+C / SIGTERM sets .flag so logging loops end cleanly."""
+    flag = False
+
+    @classmethod
+    def install(cls):
+        def h(*_):
+            cls.flag = True
+        signal.signal(signal.SIGINT, h)
+        signal.signal(signal.SIGTERM, h)
+
+
+# ---------------------------------------------------------------- device
+
+def find_meters():
+    out = []
+    for p in list_ports.comports():
+        if p.vid == VID and p.pid == PID and (p.manufacturer or "").startswith("OpenOSC"):
+            out.append({"port": p.device, "serial": p.serial_number, "product": p.product,
+                        "location": p.location})
+    return sorted(out, key=lambda d: d["port"])
+
+
+class Meter:
+    def __init__(self, port=None, serial_no=None, timeout=10.0, verbose=False):
+        self.want_port = port or os.environ.get("ZT_PORT")
+        self.want_serial = serial_no or os.environ.get("ZT_SERIAL")
+        self.timeout = timeout
+        self.verbose = verbose
+        self.s = None
+        self.switched = False
+        self.port = None
+        self.serial_no = None
+        self.idn = None
+        self.open()
+
+    # -- connection
+    def _locate(self, wait=0.0):
+        end = time.time() + wait
+        while True:
+            if self.want_port and not self.serial_no:
+                if os.path.exists(self.want_port):
+                    return self.want_port
+            else:
+                ms = find_meters()
+                sn = self.serial_no or self.want_serial
+                if sn:
+                    ms = [m for m in ms if m["serial"] == sn]
+                if len(ms) > 1 and not sn:
+                    raise ZtError("several meters found, pick one with --serial or --port: "
+                                  + ", ".join(f'{m["port"]} ({m["serial"]})' for m in ms))
+                if ms:
+                    return ms[0]["port"]
+            if time.time() >= end:
+                raise ZtError("no OpenOSC meter found on USB (is it on, in OpenOSC, "
+                              "USB controller Enabled, run mode 200/100?)")
+            time.sleep(0.3)
+
+    def open(self, wait=0.0):
+        port = self._locate(wait)
+        last = None
+        for _ in range(30):
+            try:
+                self.s = serial.Serial(port, BAUD, timeout=self.timeout, exclusive=True)
+                break
+            except serial.SerialException as e:
+                last = e
+                if "busy" in str(e).lower() or "lock" in str(e).lower():
+                    raise ZtError(f"{port} is in use by another program (zoyi_gui, a browser "
+                                  "panel or another zt?)") from e
+                time.sleep(0.3)
+        else:
+            raise ZtError(f"cannot open {port}: {last}")
+        self.port = port
+        time.sleep(0.05)
+        self.s.reset_input_buffer()
+        self.idn = self.query("*IDN?")
+        parts = self.idn.split(",")
+        if len(parts) < 4 or parts[0] != "OpenOSC":
+            raise ZtError(f"unexpected *IDN? reply: {self.idn!r}")
+        self.serial_no = parts[2]
+
+    def close(self):
+        if self.s:
+            try:
+                self.s.close()
+            except Exception:
+                pass
+            self.s = None
+
+    def reconnect(self, wait=20.0):
+        self.close()
+        time.sleep(0.8)
+        self.open(wait=wait)
+
+    @property
+    def profile(self):
+        return self.idn.split(",")[1]
+
+    @property
+    def mode(self):
+        return {"DS1052": "scope", "XDM1041": "dmm"}.get(self.profile, self.profile)
+
+    @property
+    def firmware(self):
+        return self.idn.split(",")[3]
+
+    # -- I/O
+    def write(self, cmd):
+        if self.verbose:
+            print(f"-> {cmd}", file=sys.stderr)
+        self.s.write((cmd + "\n").encode())
+        self.s.flush()
+
+    def readline(self, timeout=None):
+        if timeout is not None:
+            self.s.timeout = timeout
+        try:
+            line = self.s.readline()
+        finally:
+            self.s.timeout = self.timeout
+        if not line.endswith(b"\n"):
+            raise ZtError("timeout waiting for a reply")
+        r = line.decode(errors="replace").strip()
+        if self.verbose:
+            print(f"<- {r}", file=sys.stderr)
+        return r
+
+    def query(self, cmd, timeout=None):
+        self.write(cmd)
+        return self.readline(timeout)
+
+    def _read_exact(self, n, timeout):
+        buf = bytearray()
+        end = time.time() + timeout
+        while len(buf) < n:
+            chunk = self.s.read(min(n - len(buf), 65536))
+            if chunk:
+                buf += chunk
+                end = time.time() + timeout
+            elif time.time() > end:
+                raise ZtError(f"timeout in binary reply ({len(buf)}/{n} bytes)")
+        return bytes(buf)
+
+    def query_block(self, cmd, timeout=None):
+        """IEEE 488.2 definite-length block -> bytes, or None if the meter said NAN."""
+        t = timeout or self.timeout
+        self.write(cmd)
+        old = self.s.timeout
+        self.s.timeout = t
+        try:
+            c = self._read_exact(1, t)
+            while c in (b"\r", b"\n", b" "):
+                c = self._read_exact(1, t)
+            if c != b"#":
+                rest = self.s.readline()
+                txt = (c + rest).decode(errors="replace").strip()
+                if txt.upper() == "NAN":
+                    return None
+                raise ZtError(f"expected a data block, got {txt!r}")
+            nd = int(self._read_exact(1, t))
+            length = int(self._read_exact(nd, t))
+            data = self._read_exact(length, t)
+            # trailing LF
+            if self.s.in_waiting:
+                self.s.read(1)
+            else:
+                self.s.timeout = 0.2
+                self.s.read(1)
+        finally:
+            self.s.timeout = old
+        if self.verbose:
+            print(f"<- #block {len(data)} bytes", file=sys.stderr)
+        return data
+
+    def command(self, cmd, check=True):
+        """Send a command and return the error it caused (None = OK)."""
+        self.write(cmd)
+        if not check:
+            return None
+        err = self.query("SYST:ERR?")
+        code = err.split(",", 1)[0]
+        if code.strip() not in ("0", "+0"):
+            return err
+        return None
+
+    def must(self, cmd):
+        err = self.command(cmd)
+        if err:
+            raise ZtError(f"{cmd}: {err}")
+
+    def errors(self):
+        out = []
+        for _ in range(20):
+            e = self.query("SYST:ERR?")
+            if e.split(",", 1)[0].strip() in ("0", "+0"):
+                break
+            out.append(e)
+        return out
+
+    # -- mode handling
+    def ensure(self, mode, allow_switch=True):
+        if self.mode == mode:
+            return
+        if not allow_switch:
+            raise ZtError(f"meter is in {self.mode} mode; this needs {mode} (drop --no-switch "
+                          f"or run: zt mode {mode})")
+        self.set_mode(mode)
+
+    def set_mode(self, mode):
+        self.switched = True
+        target = {"scope": "SCOP", "dmm": "DMM", "gen": "GEN"}[mode]
+        self.write(f"SYST:MODE {target}")
+        if mode == "gen":
+            time.sleep(0.5)
+            return
+        # The ZT703S re-enumerates USB when the profile changes.
+        time.sleep(1.0)
+        self.reconnect(wait=20.0)
+        for _ in range(20):
+            if self.mode == mode:
+                return
+            time.sleep(0.5)
+            self.reconnect(wait=20.0)
+        raise ZtError(f"meter did not switch to {mode}")
+
+
+# ---------------------------------------------------------------- multimeter
+
+DMM_FUNCS = {
+    # name: (CONF command, unit, label)
+    "vdc": ("CONF:VOLT:DC", "V", "DC volts"),
+    "vac": ("CONF:VOLT:AC", "V", "AC volts"),
+    "mvdc": ("CONF:MVOL:DC", "V", "DC millivolts"),
+    "mvac": ("CONF:MVOL:AC", "V", "AC millivolts"),
+    "adc": ("CONF:CURR:DC", "A", "DC amps"),
+    "aac": ("CONF:CURR:AC", "A", "AC amps"),
+    "madc": ("CONF:MCUR:DC", "A", "DC milliamps"),
+    "maac": ("CONF:MCUR:AC", "A", "AC milliamps"),
+    "res": ("CONF:RES", "Ohm", "resistance"),
+    "cap": ("CONF:CAP", "F", "capacitance"),
+    "cont": ("CONF:CONT", "Ohm", "continuity"),
+    "diode": ("CONF:DIOD", "V", "diode"),
+    "temp": ("CONF:TEMP", "degC", "temperature (type K)"),
+}
+DMM_ALIASES = {"v": "vdc", "dcv": "vdc", "acv": "vac", "mv": "mvdc", "a": "adc", "i": "adc",
+               "idc": "adc", "iac": "aac", "ma": "madc", "ohm": "res", "r": "res",
+               "c": "cap", "beep": "cont", "diod": "diode", "d": "diode", "t": "temp"}
+# function code in SYST:DMM:RES? -> name
+DMM_CODES = {0: "vdc", 1: "vac", 2: "res", 3: "cont", 4: "diode", 5: "cap", 6: "adc",
+             7: "aac", 8: "mvdc", 9: "mvac", 10: "madc", 11: "maac", 12: "temp"}
+DMM_STATUS = {0: "ok", 6: "overload", 14: "no_reading"}
+
+
+def dmm_func_name(name):
+    n = name.lower()
+    n = DMM_ALIASES.get(n, n)
+    if n not in DMM_FUNCS:
+        raise ZtError(f"unknown function {name!r}; use one of: {', '.join(DMM_FUNCS)}")
+    return n
+
+
+def dmm_reading(m):
+    r = m.query("SYST:DMM:RES?").split(",")
+    if len(r) < 11:
+        raise ZtError(f"bad SYST:DMM:RES? reply: {','.join(r)}")
+    code = int(float(r[0]))
+    func = DMM_CODES.get(code, f"code{code}")
+    status = int(float(r[2]))
+    unit = DMM_FUNCS.get(func, (None, "", ""))[1]
+    return {
+        "time": now_iso(),
+        "func": func,
+        "value": fnum(r[1]) if status == 0 else None,
+        "unit": unit,
+        "status": DMM_STATUS.get(status, f"status{status}"),
+        "range": int(float(r[5])),
+        "auto_range": {1: True, 0: False}.get(int(float(r[6]))),
+        "hold": r[7].strip() == "1",
+        "rel": r[8].strip() == "1",
+        "seq": int(float(r[9])),
+        "t_us": int(float(r[10])),
+    }
+
+
+def dmm_text(d):
+    if d["status"] == "ok":
+        v = eng(d["value"], d["unit"].replace("Ohm", "Ω").replace("degC", "°C"), 5)
+    elif d["status"] == "overload":
+        v = "OL"
+    else:
+        v = "--"
+    flags = [x for x, on in (("HOLD", d["hold"]), ("REL", d["rel"]),
+                             ("MANUAL", d["auto_range"] is False)) if on]
+    return f"{v}  [{DMM_FUNCS.get(d['func'], ('', '', d['func']))[2]}]" + (
+        "  " + " ".join(flags) if flags else "")
+
+
+def dmm_setup(m, args):
+    """Returns True when the reading needs to settle (mode, function or range changed)."""
+    m.ensure("dmm", not args.no_switch)
+    changed = m.switched
+    if getattr(args, "func", None):
+        changed = True
+        f = dmm_func_name(args.func)
+        m.must(DMM_FUNCS[f][0])
+        m.query("*OPC?", timeout=15)
+    rng = getattr(args, "range", None)
+    if rng is not None:
+        if str(rng).lower() == "auto":
+            m.must("AUTO")
+        else:
+            m.must(f"RANG {int(rng)}")
+        m.query("*OPC?", timeout=15)
+        changed = True
+    return changed
+
+
+def wait_fresh(m, timeout=5.0):
+    """After a mode/function/range change: wait for two consecutive new readings on the
+    same range (auto-range has settled), and return the second."""
+    prev = dmm_reading(m)
+    seen = None
+    end = time.time() + timeout
+    while time.time() < end:
+        time.sleep(0.12)
+        d = dmm_reading(m)
+        if d["seq"] == prev["seq"]:
+            continue
+        prev = d
+        if d["status"] == "no_reading":
+            seen = None
+            continue
+        if seen is not None and seen["range"] == d["range"]:
+            return d
+        seen = d
+    return dmm_reading(m)
+
+
+def cmd_dmm(m, args):
+    changed = dmm_setup(m, args)
+    if args.hold is not None:
+        m.must(f"SYST:DMM:HOLD {'ON' if args.hold else 'OFF'}")
+    if args.rel is not None:
+        m.must(f"SYST:DMM:REL {'ON' if args.rel else 'OFF'}")
+    d = wait_fresh(m) if changed else dmm_reading(m)
+    if args.ranges:
+        lst = m.query("SYST:DMM:RANG:LIST?").split(",")
+        d["ranges"] = [fnum(x) for x in lst[1:]]
+    emit(args, d, dmm_text(d) + (f"\nranges: {d['ranges']}" if args.ranges else ""))
+
+
+def cmd_dmm_stats(m, args):
+    m.ensure("dmm", not args.no_switch)
+    if args.reset:
+        m.must("SYST:DMM:STAT:RES")
+    r = m.query("SYST:DMM:STAT?").split(",")
+    keys = ["count", "min", "max", "avg"]
+    d = {k: fnum(v) for k, v in zip(keys, r)}
+    if d.get("count") is not None:
+        d["count"] = int(d["count"])
+    d["raw"] = ",".join(r)
+    emit(args, d)
+
+
+class Summary:
+    def __init__(self):
+        self.n = 0
+        self.min = None
+        self.max = None
+        self.sum = 0.0
+        self.sum2 = 0.0
+        self.first = None
+        self.last = None
+        self.bad = 0
+
+    def add(self, v):
+        if v is None:
+            self.bad += 1
+            return
+        self.n += 1
+        self.sum += v
+        self.sum2 += v * v
+        self.min = v if self.min is None else min(self.min, v)
+        self.max = v if self.max is None else max(self.max, v)
+        if self.first is None:
+            self.first = v
+        self.last = v
+
+    def result(self):
+        mean = self.sum / self.n if self.n else None
+        sd = math.sqrt(max(0.0, self.sum2 / self.n - mean * mean)) if self.n else None
+        return {"count": self.n, "invalid": self.bad, "min": self.min, "max": self.max,
+                "mean": mean, "stdev": sd, "first": self.first, "last": self.last,
+                "pk_pk": (self.max - self.min) if self.n else None}
+
+
+def open_out(path, header):
+    if not path or path == "-":
+        return None, None
+    new = not os.path.exists(path) or os.path.getsize(path) == 0
+    f = open(path, "a", newline="")
+    w = csv.writer(f)
+    if new:
+        w.writerow(header)
+        f.flush()
+    return f, w
+
+
+def robust(m, fn):
+    """Run fn(); on a USB drop reconnect once and retry."""
+    try:
+        return fn()
+    except (serial.SerialException, OSError, ZtError) as e:
+        print(f"! link problem ({e}); reconnecting", file=sys.stderr)
+        m.reconnect(wait=30.0)
+        return fn()
+
+
+def cmd_log(m, args):
+    """Multimeter logging for a duration."""
+    if dmm_setup(m, args):
+        wait_fresh(m)
+    Stop.install()
+    header = ["time", "elapsed_s", "func", "value", "unit", "status", "range", "auto_range",
+              "hold", "rel", "seq"]
+    f, w = open_out(args.output, header)
+    summ = Summary()
+    t0 = time.time()
+    end = t0 + args.duration if args.duration else None
+    last_seq = None
+    nextt = t0
+    rows = 0
+    try:
+        if not args.json and not args.quiet:
+            print("time                           elapsed   reading", file=sys.stderr)
+        while not Stop.flag and (end is None or time.time() < end):
+            d = robust(m, lambda: dmm_reading(m))
+            fresh = d["seq"] != last_seq
+            if fresh or args.all:
+                last_seq = d["seq"]
+                el = time.time() - t0
+                summ.add(d["value"] if d["status"] == "ok" else None)
+                row = [d["time"], f"{el:.3f}", d["func"], "" if d["value"] is None else repr(d["value"]),
+                       d["unit"], d["status"], d["range"], d["auto_range"], int(d["hold"]),
+                       int(d["rel"]), d["seq"]]
+                if w:
+                    w.writerow(row)
+                    f.flush()
+                rows += 1
+                if args.json:
+                    print(json.dumps({**d, "elapsed_s": round(el, 3)}), flush=True)
+                elif not args.quiet:
+                    print(f"{d['time']}  {el:8.2f}  {dmm_text(d)}", flush=True)
+                if args.limit and rows >= args.limit:
+                    break
+            nextt += args.interval
+            sl = nextt - time.time()
+            if sl > 0:
+                time.sleep(sl)
+            else:
+                nextt = time.time()
+    finally:
+        if f:
+            f.close()
+    res = summ.result()
+    res.update({"func": d["func"] if rows else None, "unit": d["unit"] if rows else None,
+                "duration_s": round(time.time() - t0, 3), "rows": rows,
+                "file": args.output})
+    if args.json:
+        print(json.dumps({"summary": res}))
+    else:
+        u = res["unit"] or ""
+        print(f"\n{rows} readings in {res['duration_s']:.1f} s"
+              + (f" -> {args.output}" if args.output else ""), file=sys.stderr)
+        if res["count"]:
+            print(f"min {eng(res['min'], u)}   max {eng(res['max'], u)}   mean {eng(res['mean'], u)}"
+                  f"   stdev {eng(res['stdev'], u)}   p-p {eng(res['pk_pk'], u)}"
+                  + (f"   invalid {res['invalid']}" if res["invalid"] else ""), file=sys.stderr)
+
+
+# ---------------------------------------------------------------- scope
+
+MEAS_FIELDS = ["freq_hz", "vpp", "rms", "period_s", "mean", "min", "max", "ac_rms", "duty_pct",
+               "rising_edges", "reserved", "counter_hz", "amplitude", "top", "bottom",
+               "clipped", "freq_source"]
+SETT_FIELDS = ["tdiv", "toffs", "trig_src", "trig_slope", "trig_level", "trig_nrej", "trig_pos",
+               "mdep", "roll", "interleave",
+               "ch1_on", "ch1_coup", "ch1_probe", "ch1_vdiv", "ch1_offs",
+               "ch2_on", "ch2_coup", "ch2_probe", "ch2_vdiv", "ch2_offs",
+               "trig_mode", "trig_when", "trig_time_low", "trig_time_upp",
+               "trig_lev_low", "trig_lev_high"]
+STAT_FIELDS = ["trig_state", "trig_sweep", "srate", "interleave_state", "progress",
+               "ch1_counter_hz", "ch2_counter_hz", "counter_quality", "remote"]
+
+
+def conv(v):
+    v = v.strip()
+    try:
+        f = float(v)
+        if math.isnan(f):
+            return None
+        return int(f) if f.is_integer() and "e" not in v.lower() and "." not in v else f
+    except ValueError:
+        return v.strip('"')
+
+
+def scope_settings(m):
+    r = m.query("ACQ:SETT?").split("|")
+    return {k: conv(v) for k, v in zip(SETT_FIELDS, r)}
+
+
+def scope_status(m):
+    r = m.query("ACQ:STAT?").split("|")
+    return {k: conv(v) for k, v in zip(STAT_FIELDS, r)}
+
+
+def channels_arg(s):
+    if s in (None, "", "all", "both"):
+        return [1, 2]
+    return [int(x) for x in str(s).replace("ch", "").replace("CH", "").split(",")]
+
+
+def scope_meas(m, ch, rec=False, fresh=True):
+    if fresh:
+        # Release the frame this session holds, so RUN measures a new acquisition.
+        m.command("WAV:SNAP", check=False)
+    m.must(f"WAV:SOUR CHAN{ch}")
+    r = m.query(f"WAV:MEAS? {'REC' if rec else 'SCR'}", timeout=30)
+    if r.upper() == "NAN":
+        raise ZtError(f"no measurement for CH{ch}: {', '.join(m.errors()) or 'no data yet'}")
+    vals = r.split(",")
+    d = {k: conv(v) for k, v in zip(MEAS_FIELDS, vals)}
+    d.pop("reserved", None)
+    return d
+
+
+def meas_text(ch, d):
+    return (f"CH{ch}: f {eng(d['freq_hz'], 'Hz')}  Vpp {eng(d['vpp'], 'V')}  RMS {eng(d['rms'], 'V')}"
+            f"  mean {eng(d['mean'], 'V')}  min {eng(d['min'], 'V')}  max {eng(d['max'], 'V')}"
+            f"  duty {('%.1f %%' % d['duty_pct']) if d['duty_pct'] is not None else '--'}"
+            + ("  CLIPPED" if d.get("clipped") else ""))
+
+
+def cmd_meas(m, args):
+    m.ensure("scope", not args.no_switch)
+    out = {}
+    lines = []
+    for i, ch in enumerate(channels_arg(args.ch)):
+        d = scope_meas(m, ch, args.rec, fresh=(i == 0))
+        out[f"ch{ch}"] = d
+        lines.append(meas_text(ch, d))
+    emit(args, {"time": now_iso(), **out}, "\n".join(lines))
+
+
+def cmd_meas_log(m, args):
+    m.ensure("scope", not args.no_switch)
+    Stop.install()
+    chs = channels_arg(args.ch)
+    keys = [k for k in MEAS_FIELDS if k != "reserved"]
+    header = ["time", "elapsed_s"] + [f"ch{c}_{k}" for c in chs for k in keys]
+    f, w = open_out(args.output, header)
+    t0 = time.time()
+    end = t0 + args.duration if args.duration else None
+    nextt = t0
+    summ = {c: Summary() for c in chs}
+    rows = 0
+    try:
+        while not Stop.flag and (end is None or time.time() < end):
+            stamp = now_iso()
+            el = time.time() - t0
+            data = {}
+            for i, c in enumerate(chs):
+                try:
+                    data[c] = robust(m, lambda c=c, i=i: scope_meas(m, c, args.rec, fresh=(i == 0)))
+                except ZtError as e:
+                    print(f"! CH{c}: {e}", file=sys.stderr)
+                    data[c] = {k: None for k in keys}
+                summ[c].add(data[c].get(args.field))
+            if w:
+                w.writerow([stamp, f"{el:.3f}"] + ["" if data[c].get(k) is None else data[c][k]
+                                                   for c in chs for k in keys])
+                f.flush()
+            rows += 1
+            if args.json:
+                print(json.dumps({"time": stamp, "elapsed_s": round(el, 3),
+                                  **{f"ch{c}": data[c] for c in chs}}), flush=True)
+            elif not args.quiet:
+                print(f"{stamp}  {el:8.2f}  " + "  |  ".join(meas_text(c, data[c]) for c in chs),
+                      flush=True)
+            if args.limit and rows >= args.limit:
+                break
+            nextt += args.interval
+            sl = nextt - time.time()
+            if sl > 0:
+                time.sleep(sl)
+            else:
+                nextt = time.time()
+    finally:
+        if f:
+            f.close()
+    res = {f"ch{c}": summ[c].result() for c in chs}
+    res.update({"field": args.field, "rows": rows, "duration_s": round(time.time() - t0, 3),
+                "file": args.output})
+    if args.json:
+        print(json.dumps({"summary": res}))
+    else:
+        print(f"\n{rows} rows in {res['duration_s']:.1f} s"
+              + (f" -> {args.output}" if args.output else ""), file=sys.stderr)
+        for c in chs:
+            s = res[f"ch{c}"]
+            if s["count"]:
+                print(f"CH{c} {args.field}: min {s['min']:.6g}  max {s['max']:.6g}  "
+                      f"mean {s['mean']:.6g}  stdev {s['stdev']:.3g}", file=sys.stderr)
+
+
+def parse_multiblock(data):
+    """Payload of WAV:FRAM?/VIEW?/ENV? -> (seq, [(ch, preamble dict, values list)])."""
+    nl = data.index(b"\n")
+    seq, count = (int(x) for x in data[:nl].split(b","))
+    pos = nl + 1
+    pres = []
+    for _ in range(count):
+        e = data.index(b"\n", pos)
+        f = data[pos:e].decode().split(",")
+        pos = e + 1
+        p = [float(x) for x in f[1:]]
+        pre = {"format": int(p[0]), "type": int(p[1]), "points": int(p[2]), "count": int(p[3]),
+               "xinc": p[4], "xorig": p[5], "xref": p[6], "yinc": p[7], "yorig": p[8],
+               "yref": p[9]}
+        pres.append((int(f[0].replace("CHAN", "")), pre))
+    out = []
+    for ch, pre in pres:
+        n = pre["points"] * (2 if pre["type"] == 1 else 1)
+        raw = data[pos:pos + n]
+        pos += n
+        out.append((ch, pre, raw))
+    return seq, out
+
+
+def volts(pre, b):
+    return (b - pre["yorig"] - pre["yref"]) * pre["yinc"]
+
+
+def fetch_frame(m, chs, points, peak=False, env=None, timeout=None):
+    """Returns dict with seq, settings, channels {ch: {t:[...], v:[...]} or {t,vmin,vmax}}."""
+    sett = scope_settings(m)
+    rec_s = (sett.get("tdiv") or 1e-3) * 12
+    tmo = timeout or max(15.0, rec_s * 1.5 + 3)
+    # enable/disable channels as requested is up to the user; we read enabled ones
+    if env:
+        data = m.query_block(f"WAV:ENV? {int(env)}", timeout=tmo)
+    else:
+        m.must("WAV:STAR 1")
+        m.must(f"WAV:STOP {int(sett.get('mdep') or 524288)}")
+        m.must(f"WAV:POIN {int(points)}")
+        m.must(f"WAV:POIN:MODE {'PEAK' if peak else 'STR'}")
+        data = m.query_block("WAV:FRAM?", timeout=tmo)
+    if data is None:
+        raise ZtError("no waveform: " + (", ".join(m.errors()) or "no capture yet"))
+    seq, chans = parse_multiblock(data)
+    res = {"time": now_iso(), "seq": seq, "settings": sett, "channels": {}}
+    for ch, pre, raw in chans:
+        if ch not in chs:
+            continue
+        if pre["type"] == 1:
+            n = pre["points"]
+            t = [pre["xorig"] + (i - pre["xref"]) * pre["xinc"] for i in range(n)]
+            vmin = [volts(pre, raw[2 * i]) for i in range(n)]
+            vmax = [volts(pre, raw[2 * i + 1]) for i in range(n)]
+            res["channels"][ch] = {"pre": pre, "t": t, "vmin": vmin, "vmax": vmax}
+        else:
+            t = [pre["xorig"] + (i - pre["xref"]) * pre["xinc"] for i in range(len(raw))]
+            v = [volts(pre, b) for b in raw]
+            res["channels"][ch] = {"pre": pre, "t": t, "v": v}
+    if not res["channels"]:
+        raise ZtError(f"none of the requested channels {chs} are enabled on the scope")
+    return res
+
+
+def frame_csv(fr, path):
+    chs = sorted(fr["channels"])
+    first = fr["channels"][chs[0]]
+    env = "vmin" in first
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        if env:
+            w.writerow(["t_s"] + [x for c in chs for x in (f"ch{c}_min_v", f"ch{c}_max_v")])
+        else:
+            w.writerow(["t_s"] + [f"ch{c}_v" for c in chs])
+        for i, t in enumerate(first["t"]):
+            row = [f"{t:.9g}"]
+            for c in chs:
+                d = fr["channels"][c]
+                if env:
+                    row += [f"{d['vmin'][i]:.5g}" if i < len(d["vmin"]) else "",
+                            f"{d['vmax'][i]:.5g}" if i < len(d["vmax"]) else ""]
+                else:
+                    row.append(f"{d['v'][i]:.5g}" if i < len(d["v"]) else "")
+            w.writerow(row)
+
+
+def frame_summary(fr):
+    out = {"time": fr["time"], "seq": fr["seq"]}
+    for c, d in fr["channels"].items():
+        vals = d.get("v") or (d["vmin"] + d["vmax"])
+        n = len(d["t"])
+        r6 = lambda x: None if x is None else float(f"{x:.6g}")
+        out[f"ch{c}"] = {"points": n, "dt_s": d["pre"]["xinc"],
+                         "span_s": r6((d["t"][-1] - d["t"][0]) if n > 1 else 0),
+                         "t0_s": r6(d["t"][0]) if n else None,
+                         "vmin": r6(min(vals)) if vals else None,
+                         "vmax": r6(max(vals)) if vals else None,
+                         "vmean": r6(sum(vals) / len(vals)) if vals else None}
+    return out
+
+
+def resume_run(m, sweep):
+    """Undo a Single: restore the trigger sweep it replaced and go back to RUN."""
+    if sweep and sweep.upper() != "SING":
+        m.command(f"TRIG:SWE {sweep}")
+    m.command("RUN")
+
+
+def single_capture(m, timeout):
+    m.must("SING")
+    end = time.time() + timeout
+    while time.time() < end:
+        st = m.query("TRIG:STAT?")
+        if st in ("STOP", "TD"):
+            return True
+        if Stop.flag:
+            break
+        time.sleep(0.1)
+    return False
+
+
+def cmd_wave(m, args):
+    m.ensure("scope", not args.no_switch)
+    chs = channels_arg(args.ch)
+    sweep = None
+    if args.single:
+        Stop.install()
+        sweep = m.query("TRIG:SWE?")
+        if not single_capture(m, args.trigger_timeout):
+            resume_run(m, sweep)
+            raise ZtError(f"no trigger within {args.trigger_timeout:g} s (check level/source, or "
+                          "use without --single)")
+    pts = 0 if args.full else args.points
+    fr = fetch_frame(m, chs, pts, peak=args.peak, env=args.envelope)
+    summ = frame_summary(fr)
+    if args.output:
+        frame_csv(fr, args.output)
+        summ["file"] = args.output
+    if args.json and args.data:
+        summ["data"] = {f"ch{c}": {k: d[k] for k in d if k != "pre"} for c, d in fr["channels"].items()}
+    if args.json:
+        print(json.dumps(summ))
+    else:
+        for c in sorted(fr["channels"]):
+            s = summ[f"ch{c}"]
+            print(f"CH{c}: {s['points']} pts, {eng(s['span_s'], 's')} span, dt {eng(s['dt_s'], 's')}, "
+                  f"min {eng(s['vmin'], 'V')} max {eng(s['vmax'], 'V')} mean {eng(s['vmean'], 'V')}")
+        if args.output:
+            print(f"saved {args.output}")
+    if args.single and args.resume:
+        resume_run(m, sweep)
+
+
+def cmd_record(m, args):
+    """Save waveform frames repeatedly."""
+    m.ensure("scope", not args.no_switch)
+    Stop.install()
+    os.makedirs(args.output, exist_ok=True)
+    chs = channels_arg(args.ch)
+    idx = open(os.path.join(args.output, "index.jsonl"), "a")
+    t0 = time.time()
+    end = t0 + args.duration if args.duration else None
+    nextt = t0
+    n = 0
+    last_seq = None
+    sweep = m.query("TRIG:SWE?") if args.single else None
+    try:
+        while not Stop.flag and (end is None or time.time() < end):
+            if args.single:
+                if not single_capture(m, args.trigger_timeout):
+                    if not args.quiet:
+                        print(f"{now_iso()}  no trigger", file=sys.stderr)
+                    nextt = time.time()
+                    continue
+            try:
+                fr = robust(m, lambda: fetch_frame(m, chs, 0 if args.full else args.points,
+                                                   peak=args.peak, env=args.envelope))
+            except ZtError as e:
+                print(f"! {e}", file=sys.stderr)
+                time.sleep(0.5)
+                continue
+            if fr["seq"] == last_seq and not args.single:
+                time.sleep(0.05)
+                continue
+            last_seq = fr["seq"]
+            n += 1
+            name = f"frame_{n:05d}.csv"
+            frame_csv(fr, os.path.join(args.output, name))
+            s = frame_summary(fr)
+            s.update({"file": name, "elapsed_s": round(time.time() - t0, 3)})
+            idx.write(json.dumps(s) + "\n")
+            idx.flush()
+            if args.json:
+                print(json.dumps(s), flush=True)
+            elif not args.quiet:
+                print(f"{s['time']}  #{n:<5} seq {fr['seq']:<6} " + "  ".join(
+                    f"CH{c} {eng(s[f'ch{c}']['vmin'], 'V')}..{eng(s[f'ch{c}']['vmax'], 'V')}"
+                    for c in sorted(fr["channels"])), flush=True)
+            if args.limit and n >= args.limit:
+                break
+            if args.single:
+                continue
+            nextt += args.interval
+            sl = nextt - time.time()
+            if sl > 0:
+                time.sleep(sl)
+            else:
+                nextt = time.time()
+    finally:
+        idx.close()
+        if args.single:
+            resume_run(m, sweep)
+    msg = {"frames": n, "dir": args.output, "duration_s": round(time.time() - t0, 3)}
+    emit(args, msg, f"\n{n} frames saved in {args.output}/ (index.jsonl lists them)")
+
+
+def cmd_scope(m, args):
+    m.ensure("scope", not args.no_switch)
+    a = args.action
+    if a in ("run", "stop", "single", "force", "auto"):
+        m.must({"run": "RUN", "stop": "STOP", "single": "SING", "force": "TFOR",
+                "auto": "AUToscale"}[a])
+        if a == "auto":
+            time.sleep(2.5)
+        time.sleep(0.2)
+        st = scope_status(m)
+        emit(args, {"action": a, **st}, f"{a}: trigger {st['trig_state']}, sweep {st['trig_sweep']}")
+    elif a == "status":
+        st = scope_status(m)
+        emit(args, st)
+    elif a in ("settings", "get"):
+        emit(args, scope_settings(m))
+    elif a == "set":
+        cmds = []
+        if args.tdiv is not None:
+            cmds.append(f"TIM:SCAL {args.tdiv:g}")
+        if args.toffs is not None:
+            cmds.append(f"TIM:OFFS {args.toffs:g}")
+        for ch in (1, 2):
+            for opt, scpi_ in (("on", "DISP"), ("vdiv", "SCAL"), ("offs", "OFFS"),
+                               ("coup", "COUP"), ("probe", "PROB")):
+                v = getattr(args, f"{opt}{ch}")
+                if v is None:
+                    continue
+                if opt == "on":
+                    v = "ON" if v else "OFF"
+                elif isinstance(v, float):
+                    v = f"{v:g}"
+                cmds.append(f"CHAN{ch}:{scpi_} {v}")
+        if args.trig_src:
+            src = args.trig_src.upper()
+            cmds.append(f"TRIG:EDGE:SOUR {'CHAN' + src if src in ('1', '2') else src}")
+        if args.trig_level is not None:
+            cmds.append(f"TRIG:EDGE:LEV {args.trig_level:g}")
+        if args.trig_slope:
+            cmds.append(f"TRIG:EDGE:SLOP {args.trig_slope.upper()}")
+        if args.trig_sweep:
+            cmds.append(f"TRIG:SWE {args.trig_sweep.upper()}")
+        if args.trig_pos is not None:
+            cmds.append(f"TRIG:POS {args.trig_pos:g}")
+        if args.mdep is not None:
+            cmds.append(f"ACQ:MDEP {int(args.mdep)}")
+        if args.roll is not None:
+            cmds.append(f"ACQ:ROLL {'ON' if args.roll else 'OFF'}")
+        if not cmds:
+            raise ZtError("nothing to set (see zt scope set -h)")
+        errs = []
+        for c in cmds:
+            e = m.command(c)
+            if e:
+                errs.append(f"{c}: {e}")
+        s = scope_settings(m)
+        if args.json:
+            print(json.dumps({"sent": cmds, "errors": errs, "settings": s}))
+        else:
+            for c in cmds:
+                print(f"sent {c}")
+            for e in errs:
+                print(f"! {e}")
+            print(f"now: {eng(s['tdiv'], 's')}/div, CH1 {eng(s['ch1_vdiv'], 'V')}/div "
+                  f"{'on' if s['ch1_on'] else 'off'}, CH2 {eng(s['ch2_vdiv'], 'V')}/div "
+                  f"{'on' if s['ch2_on'] else 'off'}, trig {s['trig_src']} {s['trig_slope']} "
+                  f"{eng(s['trig_level'], 'V')}, depth {s['mdep']}")
+        if errs:
+            sys.exit(2)
+
+
+def cmd_fft(m, args):
+    m.ensure("scope", not args.no_switch)
+    data = m.query_block("WAV:SPEC?", timeout=15)
+    if data is None:
+        raise ZtError("no FFT: turn the FFT view on at the meter (Analyze → Display → FFT); "
+                      + ", ".join(m.errors()))
+    nl = data.index(b"\n")
+    h = data[:nl].decode().split(",")
+    rev, ch, bins, binhz, peak, vpc, window, avg = h[:8]
+    bins = int(bins)
+    mags = struct.unpack(f"<{bins}f", data[nl + 1:nl + 1 + 4 * bins])
+    vpc = float(vpc)
+    res = {"channel": ch, "bins": bins, "bin_hz": float(binhz), "peak_hz": fnum(peak),
+           "volts_per_code": vpc, "window": window, "averaged": int(avg)}
+    if args.output:
+        with open(args.output, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["freq_hz", "mag_codes", "mag_v", "mag_dbv"])
+            for i, mg in enumerate(mags):
+                v = mg * vpc if vpc else None
+                db = 20 * math.log10(v) if v and v > 0 else None
+                w.writerow([f"{i * float(binhz):.6g}", f"{mg:.6g}",
+                            "" if v is None else f"{v:.6g}", "" if db is None else f"{db:.2f}"])
+        res["file"] = args.output
+    top = sorted(range(1, bins), key=lambda i: -mags[i])[:args.top]
+    res["top"] = [{"freq_hz": i * float(binhz), "mag_v": mags[i] * vpc if vpc else None} for i in top]
+    emit(args, res, "\n".join(
+        [f"{ch} FFT: {bins} bins x {eng(float(binhz), 'Hz')}, peak {eng(fnum(peak), 'Hz')}, "
+         f"window {window}, averaged {avg}"]
+        + [f"  {eng(t['freq_hz'], 'Hz'):>12}  {eng(t['mag_v'], 'V')}" for t in res["top"]]
+        + ([f"saved {args.output}"] if args.output else [])))
+
+
+# ---------------------------------------------------------------- misc
+
+def cmd_find(args):
+    ms = find_meters()
+    if args.json:
+        print(json.dumps(ms))
+    elif not ms:
+        print("no OpenOSC meter found")
+    else:
+        for x in ms:
+            print(f"{x['port']}  serial {x['serial']}  {x['product']}  usb {x['location']}")
+
+
+def cmd_info(m, args):
+    cap = m.query("SYST:CAP?")
+    capd = {}
+    for kv in cap.split(","):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            capd[k] = v.split(";") if ";" in v else v
+    d = {"port": m.port, "serial": m.serial_no, "firmware": m.firmware, "mode": m.mode,
+         "profile": m.profile, "capabilities": capd}
+    if m.mode == "scope":
+        d["trigger"] = m.query("TRIG:STAT?")
+    else:
+        d["dmm_function"] = m.query("FUNC?").strip('"')
+    try:
+        d["parallel"] = m.query("SYST:PAR?") == "1"
+    except ZtError:
+        pass
+    emit(args, d)
+
+
+def cmd_mode(m, args):
+    if args.mode:
+        m.set_mode(args.mode)
+    emit(args, {"mode": m.mode, "profile": m.profile}, m.mode)
+
+
+def cmd_scpi(m, args):
+    out = []
+    for c in args.commands:
+        if c.strip().endswith("?"):
+            if any(k in c.upper() for k in ("DATA?", "FRAM?", "ENV?", "VIEW?", "SPEC?")):
+                b = m.query_block(c, timeout=args.timeout)
+                if b is None:
+                    r = "NAN"
+                elif args.raw_out:
+                    with open(args.raw_out, "wb") as f:
+                        f.write(b)
+                    r = f"<{len(b)} bytes saved to {args.raw_out}>"
+                else:
+                    r = f"<{len(b)} bytes binary block; use --raw-out FILE>"
+            else:
+                r = m.query(c, timeout=args.timeout)
+            out.append({"cmd": c, "reply": r})
+            if not args.json:
+                print(r)
+        else:
+            e = m.command(c)
+            out.append({"cmd": c, "error": e})
+            if not args.json:
+                print(e or "ok")
+    if args.json:
+        print(json.dumps(out))
+
+
+def bmp_to_png(data, path):
+    try:
+        from PIL import Image
+        Image.open(io.BytesIO(data)).save(path)
+        return True
+    except ImportError:
+        return False
+
+
+def cmd_shot(m, args):
+    data = m.query_block("DISP:DATA?", timeout=30)
+    if data is None:
+        raise ZtError("screenshot failed: " + ", ".join(m.errors()))
+    path = args.output or datetime.now().strftime("zt-%Y%m%d-%H%M%S.png")
+    if path.lower().endswith(".png"):
+        if not bmp_to_png(data, path):
+            path = path[:-4] + ".bmp"
+            open(path, "wb").write(data)
+    else:
+        open(path, "wb").write(data)
+    emit(args, {"file": os.path.abspath(path), "bytes": os.path.getsize(path)}, f"saved {path}")
+
+
+def cmd_gen(m, args):
+    sent = []
+    if args.func:
+        sent.append(f"SOUR:FUNC {args.func.upper()}")
+    if args.freq is not None:
+        sent.append(f"SOUR:FREQ {args.freq:g}")
+    if args.duty is not None:
+        sent.append(f"SOUR:PULS:DCYC {args.duty:g}")
+    if args.on:
+        sent.append("OUTP ON")
+    if args.off:
+        sent.append("OUTP OFF")
+    errs = [f"{c}: {e}" for c in sent if (e := m.command(c))]
+    d = {"output": m.query("OUTP?") == "1", "func": m.query("SOUR:FUNC?"),
+         "freq_hz": fnum(m.query("SOUR:FREQ?"))}
+    if d["func"].upper().startswith("SQU"):
+        d["duty_pct"] = fnum(m.query("SOUR:PULS:DCYC?"))
+    d["errors"] = errs
+    emit(args, d, f"generator {'ON' if d['output'] else 'off'}: {d['func']} {eng(d['freq_hz'], 'Hz')}"
+         + (f" duty {d.get('duty_pct')}%" if "duty_pct" in d else "")
+         + ("".join(f"\n! {e}" for e in errs)))
+    if errs:
+        sys.exit(2)
+
+
+def cmd_files(m, args):
+    folder = args.folder.upper()
+    start, items = 0, []
+    while True:
+        r = m.query(f'MMEM:CAT? "{folder}",{start}')
+        parts = re.findall(r'"([^"]*)",(\d+)', r)
+        head = r.split(",")[:2]
+        total = int(head[0]) if head and head[0].isdigit() else 0
+        items += [{"name": n, "size": int(s)} for n, s in parts]
+        start += len(parts)
+        if not parts or start >= total:
+            break
+    if args.json:
+        print(json.dumps({"folder": folder, "files": items}))
+    else:
+        for it in items:
+            print(f"{it['size']:>10}  {folder}/{it['name']}")
+        if not items:
+            print(f"(no files in {folder})")
+
+
+def cmd_pull(m, args):
+    data = m.query_block(f'MMEM:DATA? "{args.path}"', timeout=120)
+    if data is None:
+        raise ZtError(", ".join(m.errors()) or "no such file")
+    dest = args.dest or os.path.basename(args.path)
+    if os.path.isdir(dest):
+        dest = os.path.join(dest, os.path.basename(args.path))
+    open(dest, "wb").write(data)
+    emit(args, {"file": dest, "bytes": len(data)}, f"saved {dest} ({len(data)} bytes)")
+
+
+def cmd_decode(m, args):
+    if args.proto:
+        m.must(f"DEC:PROT {args.proto.upper()}")
+    d = {"state": m.query("DEC:STAT?") == "1", "protocol": m.query("DEC:PROT?"),
+         "result": m.query("DEC:RES?")}
+    if args.data or args.output:
+        b = m.query_block("DEC:DATA?", timeout=60)
+        txt = b.decode(errors="replace") if b else ""
+        if args.output:
+            open(args.output, "w").write(txt)
+            d["file"] = args.output
+        else:
+            d["data"] = txt
+    if args.json:
+        print(json.dumps(d))
+    else:
+        print(f"decoder {'on' if d['state'] else 'off'}: {d['protocol']}\nresult: {d['result']}")
+        if "data" in d:
+            print(d["data"], end="")
+        if "file" in d:
+            print(f"saved {d['file']}")
+
+
+# ---------------------------------------------------------------- CLI
+
+EXAMPLES = {
+    "find": ["zt find", "zt -j find"],
+    "info": ["zt info", "zt -j info | jq .firmware"],
+    "mode": ["zt mode", "zt mode scope", "zt mode dmm"],
+    "dmm": ["zt dmm", "zt -j dmm", "zt dmm -f vac", "zt dmm -f res --ranges", "zt dmm -r 2",
+            "zt dmm --rel on"],
+    "dmm-stats": ["zt dmm-stats", "zt dmm-stats --reset"],
+    "log": ["zt log -d 10m -i 0.5 -o volts.csv", "zt -j log -f adc -d 30s -q",
+            "zt log -n 20", "zt log -f temp -d 2h -i 10 -o temp.csv"],
+    "meas": ["zt meas", "zt -j meas -c 1", "zt meas --rec"],
+    "meas-log": ["zt meas-log -c 1 -d 1h -i 5 -o meas.csv",
+                 "zt -j meas-log -c 1 -n 10 -q --field freq_hz"],
+    "wave": ["zt wave -o cap.csv", "zt wave -c 1 --full -o full.csv", "zt wave --peak --points 2000",
+             "zt wave --envelope 1000 -o env.csv", "zt wave --single --trigger-timeout 5m -o trig.csv",
+             "zt -j wave -c 1 --points 200 --data"],
+    "record": ["zt record -o caps/ -d 60 -i 2", "zt record -o glitches/ --single -n 20 --peak"],
+    "scope": ["zt scope status", "zt scope settings", "zt scope run", "zt scope single",
+              "zt scope set --tdiv 1ms --vdiv1 500mV --trig-level 1.2",
+              "zt scope set --on2 off --mdep 16k", "zt scope set --trig-src 2 --trig-slope NEG"],
+    "fft": ["zt fft", "zt fft -o fft.csv --top 10"],
+    "shot": ["zt shot", "zt shot screen.png"],
+    "gen": ["zt gen", "zt gen --func SQU --freq 1k --duty 25", "zt gen --on", "zt gen --off"],
+    "files": ["zt files", "zt files CAPTURES"],
+    "pull": ["zt pull SCREENSHOTS/SHOT0001.PNG", "zt pull CAPTURES/CAP0001.CSV.GZ ./"],
+    "decode": ["zt decode", "zt decode --proto UART", "zt decode --data -o uart.csv"],
+    "scpi": ["zt scpi '*IDN?'", "zt scpi 'TRIG:STAT?' 'ACQ:SRAT?'", "zt scpi 'TRIG:SWE NORM'",
+             "zt scpi 'DISP:DATA?' --raw-out screen.bmp"],
+    "guide": ["zt guide"],
+    "commands": ["zt commands", "zt -j commands"],
+    "skill": ["zt skill", "zt skill > SKILL.md"],
+}
+
+AGENT_GUIDE = """\
+# zt - agent guide
+
+Controls a ZOYI ZT-703S scope/multimeter (OpenOSC firmware) over USB. No GUI needed.
+Always add -j for JSON. One JSON object per line; errors are {"error": "..."} with exit code 1.
+
+## First steps
+  zt -j find                 # [] means no meter on USB -> ask the user to plug it in / turn it on
+  zt -j info                 # firmware, mode ("scope" or "dmm"), capabilities
+  zt -j commands             # every command and option, machine-readable
+
+## Multimeter (screen switches automatically, ~3 s the first time)
+  zt -j dmm                  # {"func":"vdc","value":3.905,"unit":"V","status":"ok",...}
+  zt -j dmm -f FUNC          # FUNC: vdc vac mvdc mvac adc aac madc maac res cap cont diode temp
+  zt -j log -d 60s -q        # timed log, prints only {"summary": {min,max,mean,stdev,count,...}}
+  zt log -d 10m -i 1 -o f.csv -q   # keep the data in a CSV; summary goes to stderr
+  status: "ok" (value valid) | "overload" (OL: open circuit / out of range, value null) | "no_reading"
+  Values are SI: V, A, Ohm, F, degC. Current needs the probes in the current jacks (ask the user).
+
+## Oscilloscope
+  zt -j meas                 # per channel: freq_hz vpp rms mean min max duty_pct ... (null = n/a)
+  zt -j scope settings       # tdiv, trigger, mdep, ch1_*/ch2_* (vdiv, coup, probe, on)
+  zt scope set --tdiv 1ms --vdiv1 1 --trig-level 1.5     # SI suffixes ok: 500mV, 10us, 16k
+  zt -j wave -o cap.csv      # waveform to CSV (t_s, ch1_v, ch2_v); JSON has the per-channel summary
+  zt -j wave --single --trigger-timeout 30s -o trig.csv  # wait for a trigger first
+  zt record -o DIR -d 60 -i 2      # a CSV per frame + DIR/index.jsonl
+  zt shot screen.png         # screenshot; you can look at the PNG to see the meter's screen
+  Good defaults: --mdep 16k for fast transfers; read 'zt -j scope settings' before changing things.
+
+## Workflows
+  "What is the voltage?"          zt -j dmm -f vdc
+  "Watch X for N minutes"         zt -j log -f vdc -d Nm -i 1 -q -o x.csv  (report the summary)
+  "Frequency / Vpp of a signal"   zt -j meas -c 1  (if freq_hz is null: zt scope set --tdiv to fit
+                                  a few periods, then retry; zt shot to see the screen)
+  "Catch a glitch"                zt scope set --trig-slope NEG --trig-level V; zt -j wave --single --peak
+  Anything else                   zt scpi 'CMD?'  (SCPI reference: OpenOSC wiki "SCPI Reference")
+
+## Gotchas
+  - Only one program can use the meter: close zoyi_gui / browser panel if you get "in use".
+  - Switching scope <-> multimeter reconnects USB (handled by zt). Use --no-switch to forbid it.
+  - meas freq_hz/duty are null without a periodic signal in the window; that is not an error.
+  - wave --single waits for a real trigger; a timeout means check source/level/slope.
+  - fft needs the FFT view enabled on the meter.
+
+## Safety (do not skip)
+  - USB is NOT isolated from the probes: never measure mains/floating circuits while on USB.
+  - Never turn the generator on (zt gen --on) unless the user asked for it.
+  - Do not send SYST:REC, firmware (MMEM:UPL*) or calibration (SYST:CAL*) commands unless asked.
+"""
+
+
+# Claude Code skill (generated by install.sh via 'zt skill'). The description decides when an
+# agent loads the skill: list what the tool does and the words a user would say.
+SKILL_DESCRIPTION = (
+    "Measure and capture with the user's ZOYI ZT-703S scopemeter (OpenOSC firmware) over USB "
+    "using the `zt` CLI: multimeter readings (DC/AC voltage, current, resistance, capacitance, "
+    "continuity, diode, temperature), logging readings over time to CSV with min/max/mean, "
+    "oscilloscope measurements (frequency, Vpp, RMS, duty cycle), waveform capture and recording, "
+    "scope settings and triggers, screenshots of the meter's screen, FFT, signal generator. "
+    "Use when the user asks to measure, probe, log, monitor, scope or check a voltage, rail, "
+    "battery, current, resistance or signal on their bench, or mentions zt, ZT-703S, ZOYI, "
+    "OpenOSC, scopemeter, multimeter, DMM or oscilloscope."
+)
+
+
+def skill_markdown(prog="zt"):
+    return f"""---
+name: {prog}
+description: {json.dumps(SKILL_DESCRIPTION)}
+---
+
+# {prog}: ZOYI ZT-703S scopemeter from the shell
+
+`{prog}` is installed on PATH and drives the user's ZT-703S (OpenOSC firmware) over USB.
+
+1. **Before the first use in a session, run `{prog} guide`** and follow it. It is the current,
+   complete agent manual: workflows, JSON fields, gotchas and safety rules.
+2. Always pass `-j` and parse the JSON. Exit code 1 prints `{{"error": "..."}}`; read it.
+3. `{prog} -j find` returning `[]` means the meter is not connected or not on: ask the user.
+4. Exact options: `{prog} -j commands`, or `{prog} <command> -h` (with examples).
+
+Most common:
+```
+{prog} -j dmm -f vdc                       # one reading (vdc vac adc aac res cap cont diode temp ...)
+{prog} -j log -f vdc -d 10m -i 1 -q -o f.csv  # log, prints a summary (min/max/mean/stdev)
+{prog} -j meas -c 1                        # scope: freq_hz, vpp, rms, mean, duty_pct ...
+{prog} -j wave -o cap.csv                  # waveform to CSV
+{prog} shot screen.png                     # screenshot; look at the PNG to see the meter
+```
+
+Safety: USB is not isolated from the probes, so never measure mains or floating circuits while
+the meter is on USB. Never turn on the generator (`{prog} gen --on`), restart into Recovery,
+upload firmware or calibrate unless the user asked. Full manual: `{prog} guide`;
+README: {os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")}
+"""
+
+
+def cmd_skill(args, parser):
+    md = skill_markdown(parser.prog)
+    print(json.dumps({"skill": md}) if args.json else md, end="" if not args.json else "\n")
+
+
+def describe_parser(p):
+    """argparse -> JSON-able description of every command and option (for agents)."""
+    def actions(parser):
+        out = []
+        for a in parser._actions:
+            if isinstance(a, (argparse._HelpAction, argparse._SubParsersAction)):
+                continue
+            out.append({k: v for k, v in {
+                "flags": a.option_strings or None,
+                "name": a.dest if not a.option_strings else None,
+                "help": a.help,
+                "choices": list(a.choices) if a.choices else None,
+                "default": a.default if a.default not in (None, False, argparse.SUPPRESS) else None,
+                "required": True if a.required else None,
+                "takes_value": a.nargs != 0 if a.option_strings else None,
+                "nargs": a.nargs if a.nargs not in (None, 0) else None,
+            }.items() if v is not None})
+        return out
+    sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+    cmds = []
+    for name, sp_ in sub.choices.items():
+        cmds.append({"command": name, "help": sp_.description, "options": actions(sp_),
+                     "examples": EXAMPLES.get(name, [])})
+    return {"tool": p.prog, "summary": p.description, "global_options": actions(p),
+            "commands": cmds, "json_flag": "-j", "guide": f"{p.prog} guide"}
+
+
+def cmd_guide(args, parser):
+    print(json.dumps({"guide": AGENT_GUIDE}) if args.json else AGENT_GUIDE, end="" if not args.json else "\n")
+
+
+def cmd_commands(args, parser):
+    d = describe_parser(parser)
+    if args.json:
+        print(json.dumps(d))
+        return
+    for c in d["commands"]:
+        print(f"{c['command']:<10} {c['help']}")
+        for e in c["examples"][:2]:
+            print(f"{'':<10}   $ {e}")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="zt", description=__doc__.split("\n\n")[0],
+                                epilog="\n".join(__doc__.split("\n\n")[1:]),
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-j", "--json", action="store_true", help="JSON output (one object per line)")
+    p.add_argument("-p", "--port", help="serial port (default: auto-detect; env ZT_PORT)")
+    p.add_argument("-s", "--serial", help="pick a meter by USB serial number (env ZT_SERIAL)")
+    p.add_argument("-v", "--verbose", action="store_true", help="print SCPI traffic to stderr")
+    p.add_argument("--no-switch", action="store_true",
+                   help="never change scope/multimeter mode automatically")
+    p.add_argument("--timeout", type=float, default=10.0, help="reply timeout in seconds (10)")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    def sp(name, help_, **kw):
+        ex = EXAMPLES.get(name)
+        epilog = ("examples:\n" + "\n".join(f"  {e}" for e in ex)) if ex else None
+        return sub.add_parser(name, help=help_, description=help_, epilog=epilog,
+                              formatter_class=argparse.RawDescriptionHelpFormatter, **kw)
+
+    sp("guide", "how to use zt as an AI agent: workflows, JSON fields, gotchas, safety")
+    sp("commands", "every command, option and example (use -j for machine-readable JSON)")
+    sp("skill", "print the Claude Code SKILL.md for zt (install.sh installs it)")
+    sp("find", "list OpenOSC meters on USB")
+    sp("info", "firmware, capabilities and current mode")
+    s = sp("mode", "show or set the screen: scope, dmm or gen")
+    s.add_argument("mode", nargs="?", choices=["scope", "dmm", "gen"])
+
+    s = sp("dmm", "one multimeter reading (optionally change function/range first)")
+    s.add_argument("-f", "--func", help="vdc vac mvdc mvac adc aac madc maac res cap cont diode temp")
+    s.add_argument("-r", "--range", help="auto, or a range index (see --ranges)")
+    s.add_argument("--hold", type=lambda x: x.lower() in ("1", "on", "true"), help="on/off")
+    s.add_argument("--rel", type=lambda x: x.lower() in ("1", "on", "true"), help="on/off")
+    s.add_argument("--ranges", action="store_true", help="also list the full-scale range values")
+
+    s = sp("dmm-stats", "the meter's own min/max/avg statistics")
+    s.add_argument("--reset", action="store_true")
+
+    s = sp("log", "log multimeter readings over time (CSV and/or stdout)")
+    s.add_argument("-d", "--duration", type=duration, help="e.g. 30s, 10m, 2h (default: until Ctrl+C)")
+    s.add_argument("-i", "--interval", type=duration, default=0.3,
+                   help="poll interval (default 0.3 s; the meter makes ~3 readings/s)")
+    s.add_argument("-o", "--output", help="CSV file (appends)")
+    s.add_argument("-f", "--func", help="switch function first (see zt dmm -h)")
+    s.add_argument("-r", "--range", help="auto or range index")
+    s.add_argument("-n", "--limit", type=int, help="stop after N readings")
+    s.add_argument("--all", action="store_true", help="also record repeated (not new) readings")
+    s.add_argument("-q", "--quiet", action="store_true", help="no per-reading output")
+
+    s = sp("meas", "scope measurements (frequency, Vpp, RMS, mean, duty ...)")
+    s.add_argument("-c", "--ch", default="all", help="1, 2 or 1,2 (default both)")
+    s.add_argument("--rec", action="store_true", help="measure the whole record, not the screen window")
+
+    s = sp("meas-log", "log scope measurements over time")
+    s.add_argument("-c", "--ch", default="all")
+    s.add_argument("-d", "--duration", type=duration)
+    s.add_argument("-i", "--interval", type=duration, default=1.0)
+    s.add_argument("-o", "--output", help="CSV file (appends)")
+    s.add_argument("--field", default="vpp", help="field for the end summary (vpp, freq_hz, rms, mean ...)")
+    s.add_argument("--rec", action="store_true")
+    s.add_argument("-n", "--limit", type=int)
+    s.add_argument("-q", "--quiet", action="store_true")
+
+    def wave_opts(s):
+        s.add_argument("-c", "--ch", default="all", help="1, 2 or 1,2 (default: enabled channels)")
+        s.add_argument("--points", type=int, default=4000,
+                       help="points per channel (default 4000, decimated from the record)")
+        s.add_argument("--full", action="store_true", help="the whole record, every sample")
+        s.add_argument("--peak", action="store_true",
+                       help="min/max decimation instead of every Nth sample (keeps glitches)")
+        s.add_argument("--envelope", type=int, metavar="BUCKETS",
+                       help="min/max envelope of the whole record in N buckets")
+        s.add_argument("--single", action="store_true", help="arm a single capture and wait for a trigger")
+        s.add_argument("--trigger-timeout", type=duration, default=30.0)
+
+    s = sp("wave", "capture a waveform to CSV (time, volts per channel)")
+    wave_opts(s)
+    s.add_argument("-o", "--output", help="CSV file")
+    s.add_argument("--data", action="store_true", help="with -j: include the samples in the JSON")
+    s.add_argument("--resume", action="store_true", help="after --single, go back to RUN")
+
+    s = sp("record", "save waveform frames repeatedly into a folder (CSV per frame + index.jsonl)")
+    wave_opts(s)
+    s.add_argument("-o", "--output", required=True, help="output folder")
+    s.add_argument("-d", "--duration", type=duration)
+    s.add_argument("-i", "--interval", type=duration, default=1.0,
+                   help="time between frames (ignored with --single: every trigger is saved)")
+    s.add_argument("-n", "--limit", type=int, help="stop after N frames")
+    s.add_argument("-q", "--quiet", action="store_true")
+
+    s = sp("scope", "scope control: run stop single force auto status settings set")
+    s.add_argument("action", choices=["run", "stop", "single", "force", "auto", "status",
+                                      "settings", "get", "set"])
+    s.add_argument("--tdiv", type=si, help="time/div, e.g. 1ms")
+    s.add_argument("--toffs", type=si, help="horizontal offset, e.g. 2ms")
+    for ch in (1, 2):
+        s.add_argument(f"--on{ch}", type=lambda x: x.lower() in ("1", "on", "true"),
+                       metavar="on|off", help=f"CH{ch} display")
+        s.add_argument(f"--vdiv{ch}", type=si, metavar="V", help=f"CH{ch} volts/div, e.g. 500mV")
+        s.add_argument(f"--offs{ch}", type=si, metavar="V", help=f"CH{ch} offset")
+        s.add_argument(f"--coup{ch}", choices=["DC", "AC", "GND", "dc", "ac", "gnd"])
+        s.add_argument(f"--probe{ch}", type=int, metavar="X", help="1 10 50 100 500 1000 10000")
+    s.add_argument("--trig-src", help="1, 2 or CHAN1/CHAN2")
+    s.add_argument("--trig-level", type=si, metavar="V")
+    s.add_argument("--trig-slope", choices=["POS", "NEG", "pos", "neg"])
+    s.add_argument("--trig-sweep", choices=["AUTO", "NORM", "SING", "auto", "norm", "sing"])
+    s.add_argument("--trig-pos", type=float, metavar="PCT", help="trigger position")
+    s.add_argument("--mdep", type=si, metavar="PTS", help="memory depth per channel, e.g. 16k")
+    s.add_argument("--roll", type=lambda x: x.lower() in ("1", "on", "true"), metavar="on|off")
+
+    s = sp("fft", "spectrum shown by the scope's FFT view")
+    s.add_argument("-o", "--output", help="CSV file")
+    s.add_argument("--top", type=int, default=5, help="list the N strongest bins")
+
+    s = sp("shot", "screenshot of the meter's display (PNG or BMP)")
+    s.add_argument("output", nargs="?", help="file name (default zt-<date>.png)")
+
+    s = sp("gen", "signal generator (output stays off unless you pass --on)")
+    s.add_argument("--func", help="SIN SQU TRI HALF POS RAMP ARB")
+    s.add_argument("--freq", type=si, help="e.g. 1k")
+    s.add_argument("--duty", type=float, help="square duty %%")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--on", action="store_true", help="turn the output on")
+    g.add_argument("--off", action="store_true", help="turn the output off")
+
+    s = sp("files", "list files stored on the meter")
+    s.add_argument("folder", nargs="?", default="SCREENSHOTS",
+                   help="SCREENSHOTS LOGS CAPTURES DECODE FRA")
+    s = sp("pull", "download a file from the meter")
+    s.add_argument("path", help="FOLDER/FILENAME as listed by zt files")
+    s.add_argument("dest", nargs="?")
+
+    s = sp("decode", "protocol decoder status / decoded data")
+    s.add_argument("--proto", help="UART I2C SPI LIN CAN CANFD RS232 RS485 DMX512 ONEWIRE MODBUS "
+                                   "WS2812 IR MDIO, or OFF")
+    s.add_argument("--data", action="store_true", help="print the decoded events (CSV)")
+    s.add_argument("-o", "--output", help="save decoded CSV to a file")
+
+    s = sp("scpi", "send raw SCPI (queries end in ?; commands print 'ok' or the error)")
+    s.add_argument("commands", nargs="+")
+    s.add_argument("--raw-out", help="file for a binary block reply")
+    return p
+
+
+def main(argv=None):
+    p = build_parser()
+    args = p.parse_args(argv)
+    if args.cmd == "find":
+        return cmd_find(args)
+    if args.cmd in ("guide", "commands", "skill"):
+        {"guide": cmd_guide, "commands": cmd_commands, "skill": cmd_skill}[args.cmd](args, p)
+        return 0
+    try:
+        m = Meter(args.port, args.serial, timeout=args.timeout, verbose=args.verbose)
+    except ZtError as e:
+        if args.json:
+            print(json.dumps({"error": str(e)}))
+        else:
+            print(f"zt: {e}", file=sys.stderr)
+        return 1
+    if args.cmd == "scpi":
+        args.timeout = args.timeout
+    try:
+        fn = {"info": cmd_info, "mode": cmd_mode, "dmm": cmd_dmm, "dmm-stats": cmd_dmm_stats,
+              "log": cmd_log, "meas": cmd_meas, "meas-log": cmd_meas_log, "wave": cmd_wave,
+              "record": cmd_record, "scope": cmd_scope, "fft": cmd_fft, "shot": cmd_shot,
+              "gen": cmd_gen, "files": cmd_files, "pull": cmd_pull, "decode": cmd_decode,
+              "scpi": cmd_scpi}[args.cmd]
+        fn(m, args)
+        return 0
+    except ZtError as e:
+        if args.json:
+            print(json.dumps({"error": str(e)}))
+        else:
+            print(f"zt: {e}", file=sys.stderr)
+        return 1
+    except (serial.SerialException, OSError) as e:
+        msg = f"USB link lost: {e}"
+        print(json.dumps({"error": msg}) if args.json else f"zt: {msg}", file=sys.stdout if args.json else sys.stderr)
+        return 1
+    finally:
+        m.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
