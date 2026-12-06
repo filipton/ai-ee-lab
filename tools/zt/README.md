@@ -87,7 +87,7 @@ The meter produces about 3 readings per second; `log` records each new reading o
 | `zt scope status` | Trigger state, sweep, sample rate, counters |
 | `zt scope settings` | Timebase, trigger, memory depth, per-channel settings |
 | `zt scope set ...` | Change settings (below) |
-| `zt fft [-o fft.csv] [--top 5]` | The spectrum of the scope's FFT view (turn FFT on at the meter first) |
+| `zt fft [-o fft.csv] [--top 5]` | The spectrum of the scope's FFT view (`zt menu display FFTSOURCE CH1` turns it on; the first spectrum comes after one acquisition, which `fft` waits for) |
 | `zt decode [--proto UART] [--set UART:BAUD=9600] [--data] [-o dec.csv] [--save]` | Protocol decoder: protocol, settings (`DEC:<KEY> <VALUE>`), decoded events, CSV saved on the meter |
 | `zt counter [-c 1\|2]` | Hardware frequency counter and its quality |
 | `zt action savecsv\|saveraw\|centerchannels\|resetpan\|triggermidpoint\|armsingle` | Analyze actions; `savecsv`/`saveraw` store the capture in `CAPTURES/` |
@@ -226,7 +226,7 @@ the OpenOSC repository; offline copies are in `~/zt703s-firmware/docs/`.
 | Frequent disconnects, `error -71` in `journalctl -k` | Cable or connector. Avoid hubs |
 | `meas` shows `--` for frequency | No periodic signal in the window; widen `--tdiv` or check the trigger |
 | `wave --single` times out | No trigger: check source, level and slope (`zt scope settings`) |
-| `fft` fails | Turn the FFT view on at the meter (Analyze → Display → FFT) |
+| `fft` fails | Turn the FFT view on: `zt menu display FFTSOURCE CH1` (or Analyze → Display → FFT) |
 | Slow `wave`/`record` | Lower the memory depth (`zt scope set --mdep 16k`) or use `--points` |
 
 ## Safety
@@ -242,7 +242,11 @@ calibration runs (`SYST:CAL:ZERO/GAIN/INT`) are left out on purpose; `zt cal` on
 Against a ZT-703S with OpenOSC 0.23.17: `find`, `info`, `mode` both ways, `dmm` with function
 changes, `log`, `dmm-stats`, `meas`, `meas-log`, `wave` (decimated, `--full`, `--envelope`,
 `--single` timeout), `record`, `scope set/status/settings/run`, `shot`, `gen` (status only),
-`files`, `scpi`. Not yet tested: `fft`, `decode`, `pull`, `gen --on`, `scope auto`.
+`files`, `scpi`. Not yet tested: `decode`, `pull`, `gen --on`, `scope auto`.
+
+With OpenOSC 0.23.18 (2026-12-06): `fft` right after turning the FFT view on and with it off,
+`meas` at 512K points (1.6 s frames, 6 of 6 runs) and on a stopped scope, `meas` with CH2 off,
+`bode open` with CH2 off (error naming `--on2 on`), `scope run` with a setting (refused).
 
 2026-12-06, same meter: `rec start/stop/status/pull` (a 6 s CSV log of 20 readings; session log
 start, start while running (saved the running one first), stop, stop with none running (the

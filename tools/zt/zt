@@ -665,6 +665,11 @@ def channels_arg(s):
     return [int(x) for x in str(s).replace("ch", "").replace("CH", "").split(",")]
 
 
+def record_seconds(m):
+    """How long one acquisition takes: memory depth / sample rate."""
+    return (scope_settings(m).get("mdep") or 0) / (scope_status(m).get("srate") or 1e6)
+
+
 def scope_meas(m, ch, rec=False, fresh=True):
     if fresh:
         # Release the frame this session holds, so RUN measures a new acquisition.
@@ -672,8 +677,7 @@ def scope_meas(m, ch, rec=False, fresh=True):
     m.must(f"WAV:SOUR CHAN{ch}")
     # WAV:MEAS? waits about 1 s for the acquisition in progress and answers NAN (-230) when it
     # takes longer (deep memory: 512K points at 327 kS/s is 1.6 s); asking again goes on waiting.
-    record_s = (scope_settings(m).get("mdep") or 0) / (scope_status(m).get("srate") or 1e6)
-    end = time.time() + max(5.0, 2 * record_s + 1)
+    end = time.time() + max(5.0, 2 * record_seconds(m) + 1)
     while True:
         r = m.query(f"WAV:MEAS? {'REC' if rec else 'SCR'}", timeout=30)
         if r.upper() != "NAN":
@@ -1081,9 +1085,17 @@ def cmd_scope(m, args):
 def cmd_fft(m, args):
     m.ensure("scope", not args.no_switch)
     data = m.query_block("WAV:SPEC?", timeout=15)
-    if data is None:
-        raise ZtError("no FFT: turn the FFT view on at the meter (Analyze → Display → FFT); "
-                      + ", ".join(m.errors()))
+    end = None
+    while data is None:
+        errors = m.errors()
+        if menu_read(m, MENUS["display"][0], "FFTSOURCE").get("value") == 0:
+            raise ZtError("no FFT: the FFT view is off (zt menu display FFTSOURCE CH1 turns it on)")
+        # a view just turned on has its first spectrum after the next acquisition
+        end = end or time.time() + max(5.0, 2 * record_seconds(m) + 1)
+        if time.time() > end:
+            raise ZtError("no FFT: " + (", ".join(errors) or "no spectrum yet"))
+        time.sleep(0.2)
+        data = m.query_block("WAV:SPEC?", timeout=15)
     nl = data.index(b"\n")
     h = data[:nl].decode().split(",")
     rev, ch, bins, binhz, peak, vpc, window, avg = h[:8]
@@ -2102,7 +2114,7 @@ Always add -j for JSON. One JSON object per line; errors are {"error": "..."} wi
   - Switching scope <-> multimeter reconnects USB (handled by zt). Use --no-switch to forbid it.
   - meas freq_hz/duty are null without a periodic signal in the window; that is not an error.
   - wave --single waits for a real trigger; a timeout means check source/level/slope.
-  - fft needs the FFT view enabled on the meter.
+  - fft needs the FFT view on: zt menu display FFTSOURCE CH1 (Off turns it off again).
   - Menu rows of the other screen answer "unavailable" (DMM rows need the DMM screen); Bode
     setup rows need the Bode panel open (zt menu bode opens it, zt bode exit closes it).
   - The Bode panel needs CH2 on (zt scope set --on2 on); with it off it does not open.
