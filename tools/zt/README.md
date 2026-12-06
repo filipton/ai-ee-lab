@@ -51,7 +51,7 @@ zt shot screen.png                   # screenshot of the meter's display
 | `zt find` | List OpenOSC meters on USB (no connection) |
 | `zt info` | Port, serial number, firmware, mode, `SYST:CAP?` capabilities |
 | `zt mode [scope\|dmm\|gen]` | Show or change the screen. Scope ↔ multimeter re-connects USB; `zt` waits for it |
-| `zt scpi CMD [CMD ...]` | Raw SCPI. Queries (ending in `?`) print the reply, commands print `ok` or the error. Binary replies: `--raw-out FILE` |
+| `zt scpi CMD [CMD ...]` | Raw SCPI. Queries (header ending in `?`, e.g. `SYST:DMM:CONT? LOGGING`) print the reply, commands print `ok` or the error. Binary replies: `--raw-out FILE` |
 
 ### Multimeter (switches to the multimeter screen if needed)
 
@@ -61,6 +61,8 @@ zt shot screen.png                   # screenshot of the meter's display
 | `zt dmm -f FUNC` | Select a function first, wait for a settled reading |
 | `zt dmm -r auto\|N` | Auto range or range index N (`--ranges` lists them) |
 | `zt dmm --hold on --rel off` | HOLD / relative |
+| `zt dmm --hold-mode MAN\|DEL\|STAB\|AUTO` | What HOLD does |
+| `zt dmm -f temp --tc-type J --cold-junction 22 --temp-unit C` | Thermocouple type, manual cold junction (°C or `NONE`), screen unit |
 | `zt dmm-stats [--reset]` | The meter's own count/min/max/avg |
 | `zt log` | Log readings: `-d 10m` duration (default until Ctrl+C), `-i 0.5` interval, `-o file.csv`, `-f FUNC`, `-n N` readings, `-q` quiet, `--all` keep repeats |
 
@@ -86,12 +88,36 @@ The meter produces about 3 readings per second; `log` records each new reading o
 | `zt scope settings` | Timebase, trigger, memory depth, per-channel settings |
 | `zt scope set ...` | Change settings (below) |
 | `zt fft [-o fft.csv] [--top 5]` | The spectrum of the scope's FFT view (turn FFT on at the meter first) |
-| `zt decode [--proto UART] [--data] [-o dec.csv]` | Protocol decoder state and decoded events |
+| `zt decode [--proto UART] [--set UART:BAUD=9600] [--data] [-o dec.csv] [--save]` | Protocol decoder: protocol, settings (`DEC:<KEY> <VALUE>`), decoded events, CSV saved on the meter |
+| `zt counter [-c 1\|2]` | Hardware frequency counter and its quality |
+| `zt action savecsv\|saveraw\|centerchannels\|resetpan\|triggermidpoint\|armsingle` | Analyze actions; `savecsv`/`saveraw` store the capture in `CAPTURES/` |
+| `zt bode status\|open\|run\|stop\|data\|save\|exit` | Bode sweep; `run --yes --wait 5m -o bode.csv`; setup rows with `zt menu bode` |
 
 `zt scope set` options: `--tdiv 1ms`, `--toffs 2ms`, `--on1 on|off`, `--vdiv1 500mV`,
 `--offs1 0.2`, `--coup1 DC|AC|GND`, `--probe1 10` (same with `2` for CH2),
 `--trig-src 1|2`, `--trig-level 1.2`, `--trig-slope POS|NEG`, `--trig-sweep AUTO|NORM|SING`,
-`--trig-pos 25`, `--mdep 16k`, `--roll on|off`. Numbers accept SI suffixes (`500mV`, `1ms`, `16k`).
+`--trig-pos 25`, `--mdep 16k`, `--roll on|off`, `--trig-mode EDGE|PULS|RUNT|SLOP|VID`,
+`--trig-when ANY|LESS|GRE|INS|OUTS`, `--trig-tmin 1us`, `--trig-tmax 10us`, `--trig-high 2`,
+`--trig-low 0.8`, `--trig-pol POS|NEG`, `--nrej on|off`, `--video-std PAL|NTSC`,
+`--video-sync FIEL|ODD|EVEN|ALIN|LINE`, `--video-line 21`, `--interleave ON|OFF|AUTO`,
+`--bwl1 on|off`. Numbers accept SI suffixes (`500mV`, `1ms`, `16k`).
+
+### Recording on the meter (USB can be unplugged)
+
+| Command | What it does |
+|---|---|
+| `zt rec start` / `zt rec stop` | CSV logging: every reading to `LOGS/DMMnnnnn.CSV` (about 3/s, file limit 1 MiB) |
+| `zt rec start --session [--mode Interval\|Event] [--interval '10 s'] [--duration '8 h'] [--band '5.0 %']` | Session log: statistics per interval, or a record per change, to `LOGS/SESnnnnn.CSV` (limit 4 MiB) |
+| `zt rec stop --session` | End the session log |
+| `zt rec status` | CSV logging on/off, session settings, power-off timer, files in `LOGS` |
+| `zt rec pull [FILE] [-o out.csv]` | Download a log (default: the newest) and summarize it |
+
+With USB plugged in, the probe COM is connected to the PC ground. For floating circuits: `zt rec
+start`, unplug USB, measure, plug USB back in, `zt rec stop`, `zt rec pull`. The meter does not
+power itself off while a log runs. The session start/stop row is a toggle whose state SCPI
+cannot read: `zt rec` watches the `LOGS` folder (a file appears when a session ends) to detect
+and correct a session it started or stopped by mistake. Switching to the scope ends a session
+log (firmware rule).
 
 ### Other
 
@@ -99,8 +125,16 @@ The meter produces about 3 readings per second; `log` records each new reading o
 |---|---|
 | `zt shot [file.png]` | Screenshot (320×240; PNG needs Pillow, otherwise BMP) |
 | `zt gen [--func SIN\|SQU\|TRI\|HALF\|POS\|RAMP\|ARB] [--freq 1k] [--duty 50] [--on\|--off]` | Signal generator. The output only turns on with an explicit `--on` |
+| `zt gen --arb table.csv [--arb-rate 20k]` | Load an arbitrary table: 2-1024 codes 0-4095, separated by newlines, commas or spaces |
+| `zt gen --startup OFF\|REST --level DED\|LOW\|HIGH\|CUST --low-code N --high-code N --drive FACT\|PWM` | Output at power-on, level profile and DAC codes, square drive (ZT703S) |
 | `zt files [SCREENSHOTS\|LOGS\|CAPTURES\|DECODE\|FRA]` | Files stored on the meter |
 | `zt pull FOLDER/FILE [dest]` | Download one of them |
+| `zt rm FOLDER/FILE --yes` | Delete one of them |
+| `zt menu MENU [ROW [VALUE]] [--run]` | Any on-screen menu row: `display ch1 ch2 acq meas dmm bode colors scope-layout gen-layout dmm-layout`. No row lists all rows; a choice is set by name (`'10 s'`, `Hann`), index, number or on/off |
+| `zt settings [PATH [VALUE]] [--keys]` | `settings.json` values (`SYST:SET`); no path lists all paths |
+| `zt key KEY [--ms 1200]` | Press a panel key: `F1-F4 MENU UP DOWN LEFT RIGHT MODE HOLD AUTO REL` |
+| `zt sys [--power-off MIN] [--display-off S] [--dim PCT] [--remote on\|off] [--clock 200\|280\|360] [--parallel on\|off] [--diag]` | Idle timers, remote mode, performance profile, parallel mode; `--diag` adds stalls, boot times, performance, memory |
+| `zt cal` | Calibration status and factory record (read only) |
 
 ### Global options
 
@@ -191,7 +225,9 @@ the OpenOSC repository; offline copies are in `~/zt703s-firmware/docs/`.
 
 The USB port is **not isolated** from the probe inputs: probe ground is connected to the PC's
 ground. Never measure mains or floating circuits while the meter is plugged into the PC. The
-generator output never turns on unless `zt gen --on` is given.
+generator output never turns on unless `zt gen --on` is given, and `zt bode run` (which drives
+it) needs `--yes`. `zt rm` needs `--yes`. Firmware update (`MMEM:UPL*`, `SYST:REC:INST`) and
+calibration runs (`SYST:CAL:ZERO/GAIN/INT`) are left out on purpose; `zt cal` only reads.
 
 ## Tested
 
@@ -199,6 +235,17 @@ Against a ZT-703S with OpenOSC 0.23.17: `find`, `info`, `mode` both ways, `dmm` 
 changes, `log`, `dmm-stats`, `meas`, `meas-log`, `wave` (decimated, `--full`, `--envelope`,
 `--single` timeout), `record`, `scope set/status/settings/run`, `shot`, `gen` (status only),
 `files`, `scpi`. Not yet tested: `fft`, `decode`, `pull`, `gen --on`, `scope auto`.
+
+2026-12-06, same meter: `rec start/stop/status/pull` (a 6 s CSV log of 20 readings; session log
+start, start while running (saved the running one first), stop, stop with none running (the
+session it started was ended and reported), `pull` of both kinds), `menu` (list dmm, display,
+bode; set a choice by name; a bad name lists the choices), `settings` (list, read, `--keys`),
+`key HOLD`, `dmm --hold-mode`, `sys`, `sys --diag`, `cal`, `counter`, `bode status/open/data/exit`
+(output stayed off), `scope set` with `--trig-mode --nrej --interleave --bwl1 --bwl2` (current
+values), `gen` status and `--arb` (64 codes, output stayed off), `decode --set`, `action resetpan`,
+`rm` refusal without `--yes`, `scpi` with a query that takes an argument. Not tested: `bode run`,
+`rm --yes`, `key MODE`, `sys --parallel/--clock/--remote`, `decode --save`, the other trigger modes,
+`dmm --tc-type/--cold-junction`, unplugging USB while `rec` runs.
 
 ## Recovery / firmware notes
 

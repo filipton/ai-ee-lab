@@ -18,6 +18,8 @@ Examples
   zt scope single                      arm a single capture
   zt shot screen.png                   screenshot of the meter's display
   zt gen --func SQU --freq 1k --on     signal generator
+  zt rec start / zt rec stop / zt rec pull   record on the meter with USB unplugged
+  zt menu dmm                          any on-screen menu row (list, read, set)
   zt scpi "TRIG:STAT?"                 any raw SCPI command
 
 AI agents: start with 'zt guide' (workflows, JSON fields, safety) and 'zt -j commands'
@@ -469,7 +471,18 @@ def cmd_dmm(m, args):
         m.must(f"SYST:DMM:HOLD {'ON' if args.hold else 'OFF'}")
     if args.rel is not None:
         m.must(f"SYST:DMM:REL {'ON' if args.rel else 'OFF'}")
+    for cmd, v in (("SYST:DMM:HOLD:MODE", args.hold_mode), ("SYST:DMM:TEMP:TYPE", args.tc_type),
+                   ("SYST:DMM:TEMP:CJUN", args.cold_junction), ("SYST:DMM:TEMP:UNIT", args.temp_unit)):
+        if v is not None:
+            m.must(f"{cmd} {v}")
     d = wait_fresh(m) if changed else dmm_reading(m)
+    if args.hold_mode or args.hold is not None:
+        d["hold_mode"] = m.query("SYST:DMM:HOLD:MODE?")
+        d["hold_state"] = m.query("SYST:DMM:HOLD:STAT?")
+    if d["func"] == "temp" or args.tc_type or args.cold_junction or args.temp_unit:
+        d["tc_type"] = m.query("SYST:DMM:TEMP:TYPE?")
+        d["cold_junction"] = fnum(m.query("SYST:DMM:TEMP:CJUN?"))
+        m.errors()
     if args.ranges:
         lst = m.query("SYST:DMM:RANG:LIST?").split(",")
         d["ranges"] = [fnum(x) for x in lst[1:]]
@@ -1004,6 +1017,19 @@ def cmd_scope(m, args):
             cmds.append(f"ACQ:MDEP {int(args.mdep)}")
         if args.roll is not None:
             cmds.append(f"ACQ:ROLL {'ON' if args.roll else 'OFF'}")
+        for cmd, v in (("TRIG:MODE", args.trig_mode), ("TRIG:WHEN", args.trig_when),
+                       ("TRIG:TIME:LOW", args.trig_tmin), ("TRIG:TIME:UPP", args.trig_tmax),
+                       ("TRIG:LEV:HIGH", args.trig_high), ("TRIG:LEV:LOW", args.trig_low),
+                       ("TRIG:POL", args.trig_pol), ("TRIG:VID:STAN", args.video_std),
+                       ("TRIG:VID:SYNC", args.video_sync), ("TRIG:VID:LINE", args.video_line),
+                       ("ACQ:INT", args.interleave)):
+            if v is not None:
+                cmds.append(f"{cmd} {v:g}" if isinstance(v, float) else f"{cmd} {str(v).upper()}")
+        if args.nrej is not None:
+            cmds.append(f"TRIG:EDGE:NREJ {'ON' if args.nrej else 'OFF'}")
+        for ch in (1, 2):
+            if (v := getattr(args, f"bwl{ch}")) is not None:
+                cmds.append(f"CHAN{ch}:BWL {'ON' if v else 'OFF'}")
         if not cmds:
             raise ZtError("nothing to set (see zt scope set -h)")
         errs = []
@@ -1102,7 +1128,7 @@ def cmd_mode(m, args):
 def cmd_scpi(m, args):
     out = []
     for c in args.commands:
-        if c.strip().endswith("?"):
+        if c.split()[0].endswith("?"):
             if any(k in c.upper() for k in ("DATA?", "FRAM?", "ENV?", "VIEW?", "SPEC?")):
                 b = m.query_block(c, timeout=args.timeout)
                 if b is None:
@@ -1158,13 +1184,31 @@ def cmd_gen(m, args):
         sent.append(f"SOUR:FREQ {args.freq:g}")
     if args.duty is not None:
         sent.append(f"SOUR:PULS:DCYC {args.duty:g}")
+    for cmd, v in (("OUTP:STAR", args.startup), ("SOUR:LEV:PROF", args.level),
+                   ("SOUR:LEV:LOW", args.low_code), ("SOUR:LEV:HIGH", args.high_code),
+                   ("SOUR:SQU:DRIV", args.drive), ("SOUR:ARB:SRAT", args.arb_rate)):
+        if v is not None:
+            sent.append(f"{cmd} {v:g}" if isinstance(v, float) else f"{cmd} {v}")
+    if args.arb:
+        codes = [int(float(x)) for x in re.split(r"[\s,;]+", open(args.arb).read()) if x.strip()]
+        if not 2 <= len(codes) <= 1024 or not all(0 <= c <= 4095 for c in codes):
+            raise ZtError("--arb needs 2 to 1024 codes from 0 to 4095")
+        payload = struct.pack(f"<{len(codes)}h", *codes)
+        m.s.write(f"SOUR:ARB:DATA #{len(str(len(payload)))}{len(payload)}".encode() + payload + b"\n")
+        m.s.flush()
+        if e := m.errors():
+            raise ZtError(f"SOUR:ARB:DATA: {', '.join(e)}")
     if args.on:
         sent.append("OUTP ON")
     if args.off:
         sent.append("OUTP OFF")
     errs = [f"{c}: {e}" for c in sent if (e := m.command(c))]
     d = {"output": m.query("OUTP?") == "1", "func": m.query("SOUR:FUNC?"),
-         "freq_hz": fnum(m.query("SOUR:FREQ?"))}
+         "freq_hz": fnum(m.query("SOUR:FREQ?")), "startup": m.query("OUTP:STAR?"),
+         "level": m.query("SOUR:LEV:PROF?"), "low_code": fnum(m.query("SOUR:LEV:LOW?")),
+         "high_code": fnum(m.query("SOUR:LEV:HIGH?")), "path": m.query("SOUR:LEV:PATH?"),
+         "arb_points": fnum(m.query("SOUR:ARB:POIN?"))}
+    m.errors()
     if d["func"].upper().startswith("SQU"):
         d["duty_pct"] = fnum(m.query("SOUR:PULS:DCYC?"))
     d["errors"] = errs
@@ -1210,8 +1254,20 @@ def cmd_pull(m, args):
 def cmd_decode(m, args):
     if args.proto:
         m.must(f"DEC:PROT {args.proto.upper()}")
+    for kv in args.set or []:
+        k, _, v = kv.partition("=")
+        if not v:
+            raise ZtError(f"--set {kv!r}: use KEY=VALUE, e.g. UART:BAUD=9600")
+        m.must(f"DEC:{k.upper()} {v}")
+    if args.save:
+        m.must("DEC:SAVE")
+        end = time.time() + 60
+        while (saved := m.query("DEC:SAVE?").strip('"')) == "BUSY" and time.time() < end:
+            time.sleep(0.5)
     d = {"state": m.query("DEC:STAT?") == "1", "protocol": m.query("DEC:PROT?"),
          "result": m.query("DEC:RES?")}
+    if args.save:
+        d["saved"] = saved
     if args.data or args.output:
         b = m.query_block("DEC:DATA?", timeout=60)
         txt = b.decode(errors="replace") if b else ""
@@ -1230,6 +1286,426 @@ def cmd_decode(m, args):
             print(f"saved {d['file']}")
 
 
+# ---------------------------------------------------------------- menus, settings, keys
+# Menu rows by token, from OpenOSC 0.23.17 (src/application/remote/menus.cpp, bode.cpp). Layout
+# menus have numbered rows POS1, POS2 ... instead.
+MENUS = {
+    # name: (SCPI header, screen it needs or None, rows)
+    "display": ("DISP:CONT", "scope",
+                "VIEW TRACESTYLE GRID GRIDBRIGHTNESS SQUAREGRID PERSISTENCE AVERAGE PEAKHOLD GLOW ZOOM PAN "
+                "CENTERTRIGGER CLEAR CURSORCHANNEL TIMECURSORS VOLTAGECURSORS CURSORAX CURSORBX CURSORAY "
+                "CURSORBY MATH MATHCOUPLING REDUCTION INTERPOLATION FFTSOURCE FFTWINDOW FFTSCALE FFTDC "
+                "FFTFULLRATE FFTAVERAGE FFTTHD COUNTERSOURCE COUNTERAVERAGE COUNTERPPM COUNTERESTIMATE "
+                "COUNTERTIMED COUNTERDECIMALS VISIBLE1 INVERT1 GAIN1 POSITION1 REFERENCE1 VISIBLE2 INVERT2 "
+                "GAIN2 POSITION2 REFERENCE2"),
+    "ch1": ("CHAN1:CONT", "scope", "ENABLED COUPLING PROBE SCALE INVERT BRIGHTNESS DENSITY DENSITYCOLOR"),
+    "ch2": ("CHAN2:CONT", "scope", "ENABLED COUPLING PROBE SCALE INVERT BRIGHTNESS DENSITY DENSITYCOLOR"),
+    "acq": ("ACQ:CONT", "scope", "TIMEBASE MEMORY CAPTURED RATE ROLLING DEEPMEMORY"),
+    "meas": ("MEAS:CONT", "scope", "BASIS SHORTWINDOW"),
+    "dmm": ("SYST:DMM:CONT", "dmm",
+            "RANGE DISPLAY COLORS DIGITS STATISTICS BARGRAPH BARUNIT RELATIVE RESETSTATISTICS LOGGING "
+            "THERMOCOUPLE JUNCTION COLDJUNCTION TEMPUNIT SERIAL LOGSTART LOGMODE LOGINTERVAL LOGDURATION "
+            "LOGTHRESHOLD LOGESTIMATE WARNING WARNDC WARNAC WARNCOLOR LOOKPRESET LOOKBASE LOOKELEMENT "
+            "LOOKCOLOR LOOKRED LOOKGREEN LOOKBLUE LOOKFONT LOOKSTYLE LOOKRESETELEMENT LOOKRESETALL"),
+    "bode": ("BODE:CONT", "scope", "START STOP DENSITY SETTLE AVERAGES DRIVE LOWCODE HIGHCODE"),
+    "colors": ("ANAL:COL", "scope", "SCHEME ELEMENT COLOR RED GREEN BLUE RESETELEMENT RESETALL"),
+    "scope-layout": ("ANAL:LAY", "scope", None),
+    "gen-layout": ("SOUR:LAY", None, None),
+    "dmm-layout": ("SYST:DMM:LAY", "dmm", None),
+}
+
+
+def scpi_fail(m, what):
+    return ZtError(f"{what}: {', '.join(m.errors()) or 'refused'}")
+
+
+def menu_read(m, header, row):
+    r = m.query(f"{header}? {row}")
+    if r.upper() == "NAN":
+        raise scpi_fail(m, f"{header}? {row}")
+    if r == "ACTION":
+        return {"row": row, "kind": "action"}
+    if mm := re.fullmatch(r'(-?\d+),"(.*)"', r):
+        return {"row": row, "kind": "choice", "value": int(mm[1]), "text": mm[2]}
+    if re.fullmatch(r"-?\d+", r):
+        return {"row": row, "kind": "number", "value": int(r)}
+    return {"row": row, "kind": "info", "text": r.strip('"')}
+
+
+def menu_options(m, header, row):
+    names, start = [], 0
+    while True:
+        r = m.query(f"{header}:OPT? {row},{start}")
+        if r.upper() == "NAN":
+            raise scpi_fail(m, f"{header}:OPT? {row}")
+        total, count = (int(x) for x in r.split(",", 2)[:2])
+        names += re.findall(r'"([^"]*)"', r)
+        start += count
+        if not count or start >= total:
+            return names
+
+
+def norm(text):
+    return re.sub(r"[\s_]", "", str(text)).lower()
+
+
+def menu_set(m, header, row, value=None):
+    """Runs an action row (value None) or sets a row: a number, on/off, or a choice by its name."""
+    if value is not None and not re.fullmatch(r"-?\d+|on|off", str(value), re.I):
+        names = menu_options(m, header, row)
+        hits = [i for i, n in enumerate(names) if norm(n) == norm(value)]
+        if not hits:
+            raise ZtError(f"{row}: no choice {value!r}; choices: {', '.join(names)}")
+        value = hits[0]
+    m.must(f"{header} {row}" + ("" if value is None else f",{value}"))
+
+
+def menu_rows(m, name):
+    header, _, rows = MENUS[name]
+    if rows:
+        return rows.split()
+    out = []
+    for n in range(1, 33):
+        if m.query(f"{header}? POS{n}").upper() == "NAN":
+            m.errors()
+            break
+        out.append(f"POS{n}")
+    return out
+
+
+def cmd_menu(m, args):
+    header, screen, _ = MENUS[args.menu]
+    if screen:
+        m.ensure(screen, not args.no_switch)
+    if args.menu == "bode":  # its setup rows exist only while the Bode panel is open
+        m.must("BODE:ACT OPEN")
+    if not args.row:
+        rows = []
+        for row in menu_rows(m, args.menu):
+            try:
+                rows.append(menu_read(m, header, row))
+            except ZtError as e:
+                rows.append({"row": row, "kind": "unavailable", "error": str(e)})
+        emit(args, {"menu": args.menu, "rows": rows}, "\n".join(
+            f"{r['row']:<18} {r.get('text', r.get('value', r['kind']))}" for r in rows))
+        return
+    row = args.row.upper()
+    if args.value is not None or args.run:
+        menu_set(m, header, row, args.value)
+    d = {"menu": args.menu, **menu_read(m, header, row)}
+    if d["kind"] == "choice":
+        d["choices"] = menu_options(m, header, row)
+    emit(args, d, f"{row}: {d.get('text', d.get('value', d['kind']))}"
+         + (f"\nchoices: {', '.join(d['choices'])}" if "choices" in d else ""))
+
+
+def setting_keys(m, path):
+    keys, start = [], 0
+    while True:
+        r = m.query(f'SYST:SET:KEYS? "{path}",{start}')
+        if r.upper() == "NAN":
+            raise scpi_fail(m, f"SYST:SET:KEYS? {path!r}")
+        head = r.split(",", 2)
+        total, count = int(head[0]), int(head[1])
+        rest = head[2] if len(head) > 2 else ""
+        keys += re.findall(r'"([^"]*)"', rest) or [k for k in rest.split(",") if k]
+        start += count
+        if not count or start >= total:
+            return keys
+
+
+def cmd_settings(m, args):
+    path = args.path or ""
+    if args.value is not None:
+        m.must(f'SYST:SET "{path}",{args.value}')
+    if not path or args.keys:
+        keys = setting_keys(m, path)
+        emit(args, {"path": path, "keys": keys}, "\n".join(keys))
+        return
+    r = m.query(f'SYST:SET? "{path}"')
+    if r.upper() == "NAN":
+        e = m.errors()
+        try:  # a group: list what is under it
+            keys = setting_keys(m, path)
+        except ZtError:
+            raise ZtError(f"setting {path!r}: {', '.join(e) or 'unknown'}") from None
+        emit(args, {"path": path, "keys": keys}, "\n".join(keys))
+        return
+    try:
+        value = json.loads(r)
+    except ValueError:
+        value = r
+    emit(args, {"path": path, "value": value}, f"{path} = {r}")
+
+
+KEYS = ["F1", "F2", "F3", "F4", "MENU", "UP", "DOWN", "LEFT", "RIGHT", "MODE", "HOLD", "AUTO", "REL"]
+
+
+def cmd_key(m, args):
+    key = args.key.upper()
+    if key == "REL" and args.ms >= 1000 and not args.yes:
+        raise ZtError("holding REL can power the meter off (power-off hold setting); needs --yes")
+    m.write(f"SYST:KEY {key},{args.ms}")
+    if key == "MODE":
+        time.sleep(1.0)
+        m.reconnect(wait=20.0)
+    else:
+        m.query("*OPC?", timeout=args.ms / 1000 + 10)
+        if e := m.errors():
+            raise ZtError(f"SYST:KEY {key}: {', '.join(e)}")
+    emit(args, {"key": key, "ms": args.ms, "mode": m.mode}, f"pressed {key} for {args.ms} ms")
+
+
+ANALYZE_ACTIONS = ["centerchannels", "resetpan", "triggermidpoint", "armsingle", "savecsv", "saveraw"]
+
+
+def cmd_action(m, args):
+    m.ensure("scope", not args.no_switch)
+    m.must(f"ANAL:ACT {args.action.upper()}")
+    emit(args, {"action": args.action}, f"{args.action}: ok")
+
+
+# ---------------------------------------------------------------- recording on the meter
+# CSV logging writes every reading to LOGS/DMMnnnnn.CSV (on/off is readable). The session log writes
+# interval statistics or events to LOGS/SESnnnnn.CSV; its start/stop row is a toggle whose state SCPI
+# cannot read. Both keep the meter from powering itself off. A file is listed once it is finished.
+DMM = "SYST:DMM:CONT"
+
+
+def log_files(m):
+    files, start = [], 0
+    while True:
+        r = m.query(f'MMEM:CAT? "LOGS",{start}')
+        parts = re.findall(r'"([^"]*)",(\d+)', r)
+        total = int(r.split(",")[0]) if r.split(",")[0].isdigit() else 0
+        files += [{"name": n, "size": int(s)} for n, s in parts]
+        start += len(parts)
+        if not parts or start >= total:
+            return files
+
+
+def wait_new_log(m, before, prefix, seconds):
+    names = {f["name"] for f in before}
+    end = time.time() + seconds
+    while time.time() < end:
+        new = [f for f in log_files(m) if f["name"] not in names and f["name"].startswith(prefix)]
+        if new:
+            return new[-1]
+        time.sleep(0.5)
+    return None
+
+
+def session_toggle(m):
+    m.must(f"{DMM} LOGSTART")
+
+
+def cmd_rec(m, args):
+    m.ensure("dmm", not args.no_switch)
+    d = {"action": args.action}
+    if args.action == "pull":
+        return rec_pull(m, args)
+    if args.action == "status":
+        d["csv_logging"] = menu_read(m, DMM, "LOGGING")["value"] == 1
+        d["session"] = {r: menu_read(m, DMM, r).get("text") for r in
+                        ("LOGMODE", "LOGINTERVAL", "LOGDURATION", "LOGTHRESHOLD", "LOGESTIMATE")}
+        d["power_off_min"] = int(m.query("SYST:POW:TIM?"))
+        d["files"] = log_files(m)
+        emit(args, d)
+        return
+    before = log_files(m)
+    if not args.session:
+        if args.action == "start":
+            menu_set(m, DMM, "LOGGING", 1)
+        else:
+            menu_set(m, DMM, "LOGGING", 0)
+            d["file"] = wait_new_log(m, before, "DMM", 15)
+        d["csv_logging"] = menu_read(m, DMM, "LOGGING")["value"] == 1
+        emit(args, d, f"CSV logging {'on' if d['csv_logging'] else 'off'}"
+             + (f", saved LOGS/{d['file']['name']}" if d.get("file") else ""))
+        return
+    if args.action == "start":
+        for row, v in (("LOGMODE", args.mode), ("LOGINTERVAL", args.interval),
+                       ("LOGDURATION", args.duration), ("LOGTHRESHOLD", args.band)):
+            if v is not None:
+                menu_set(m, DMM, row, v)
+        session_toggle(m)
+        stopped = wait_new_log(m, before, "SES", 5)
+        if stopped:  # a session was running: the toggle ended it, start the new one
+            d["stopped_running"] = stopped
+            session_toggle(m)
+        emit(args, d, "session started" + (f" (a running one was saved as LOGS/{stopped['name']})"
+                                           if stopped else ""))
+        return
+    session_toggle(m)
+    d["file"] = wait_new_log(m, before, "SES", 30)
+    if not d["file"]:  # none was running: the toggle started one, end it again
+        session_toggle(m)
+        d["started_by_mistake"] = wait_new_log(m, before, "SES", 30)
+        raise ZtError("no session was running" + (
+            f"; the stray session it started was saved as LOGS/{d['started_by_mistake']['name']}"
+            if d["started_by_mistake"] else ""))
+    emit(args, d, f"session saved as LOGS/{d['file']['name']}")
+
+
+def parse_dmm_log(text):
+    rows = list(csv.DictReader(io.StringIO(text)))
+    s = Summary()
+    counts = {}
+    for r in rows:
+        st = DMM_STATUS.get(int(r["status"]), f"status{r['status']}")
+        counts[st] = counts.get(st, 0) + 1
+        if st == "ok" and r["value_si"]:
+            s.add(float(r["value_si"]))
+    t = [int(r["timestamp_us"]) for r in rows]
+    return {"kind": "dmm", "readings": len(rows), "status_counts": counts,
+            "quantity": rows[0]["quantity"] if rows else None, "unit": rows[0]["unit"] if rows else None,
+            "duration_s": (t[-1] - t[0]) / 1e6 if t else 0.0, "summary": s.result()}
+
+
+def parse_session_log(text):
+    meta, rows = {}, []
+    body = []
+    for line in text.splitlines():
+        if line.startswith("#"):
+            for kv in line[1:].split(","):
+                if "=" in kv:
+                    k, v = kv.strip().split("=", 1)
+                    meta[k] = fnum(v) if fnum(v) is not None else v
+        elif line.strip():
+            body.append(line)
+    rows = list(csv.DictReader(io.StringIO("\n".join(body))))
+    return {"kind": "session", "records": len(rows), "meta": meta}
+
+
+def rec_pull(m, args):
+    files = log_files(m)
+    name = args.file
+    if not name:
+        if not files:
+            raise ZtError("no finished files in LOGS")
+        name = files[-1]["name"]  # MMEM:CAT? lists in creation order
+    name = name.split("/")[-1]
+    data = m.query_block(f'MMEM:DATA? "LOGS/{name}"', timeout=120)
+    if data is None:
+        raise scpi_fail(m, f"LOGS/{name}")
+    dest = args.output or name
+    with open(dest, "wb") as f:
+        f.write(data)
+    text = data.decode(errors="replace")
+    d = {"file": f"LOGS/{name}", "saved": os.path.abspath(dest), "bytes": len(data),
+         **(parse_session_log(text) if name.startswith("SES") else parse_dmm_log(text))}
+    if d["kind"] == "dmm":
+        s = d["summary"]
+        txt = (f"{d['file']}: {d['readings']} readings over {d['duration_s']:.1f} s, "
+               f"min {s.get('min')} max {s.get('max')} mean {s.get('mean')} {d['unit']}")
+    else:
+        txt = f"{d['file']}: {d['records']} records, " + ", ".join(
+            f"{k}={d['meta'][k]}" for k in ("end", "elapsed_s", "min", "max", "avg") if k in d["meta"])
+    emit(args, d, txt + f"\nsaved {dest}")
+
+
+def cmd_rm(m, args):
+    if not args.yes:
+        raise ZtError("deletes a file on the meter; needs --yes")
+    m.must(f'MMEM:DEL "{args.path}"')
+    emit(args, {"deleted": args.path}, f"deleted {args.path}")
+
+
+# ---------------------------------------------------------------- Bode, counter, system, calibration
+
+BODE_FLAGS_GAIN, BODE_FLAG_PHASE = 0x3F7, 0x08
+
+
+def bode_status(m):
+    st, points, measured, sweep = m.query("BODE:STAT?").split(",")
+    return {"state": st, "points": int(points), "measured": int(measured), "sweep": int(sweep)}
+
+
+def bode_data(m):
+    data = m.query_block("BODE:DATA?", timeout=30)
+    if data is None:
+        raise scpi_fail(m, "BODE:DATA?")
+    head, rows = data.split(b"\n", 1)
+    out = []
+    for i in range(len(rows) // 16):
+        f, g, ph, flags = struct.unpack_from("<fffI", rows, i * 16)
+        out.append({"freq_hz": f, "gain_db": None if flags & BODE_FLAGS_GAIN else g,
+                    "phase_deg": None if flags & (BODE_FLAGS_GAIN | BODE_FLAG_PHASE) else ph,
+                    "flags": flags})
+    return head.decode(), out
+
+
+def cmd_bode(m, args):
+    m.ensure("scope", not args.no_switch)
+    if args.action == "run":
+        if not args.yes:
+            raise ZtError("a Bode sweep drives the generator output into your circuit; needs --yes")
+        m.must("BODE:ACT OPEN")
+        m.must("BODE:ACT RUN")
+        if args.wait:
+            end = time.time() + args.wait
+            while time.time() < end and not Stop.flag:
+                time.sleep(1.0)
+                if bode_status(m)["state"] in ("DONE", "STOPPED", "FAILED"):
+                    break
+    elif args.action in ("open", "stop", "exit", "save"):
+        m.must(f"BODE:ACT {'SAVECSV' if args.action == 'save' else args.action.upper()}")
+    d = bode_status(m)
+    if args.action == "data" or (args.action == "run" and args.wait):
+        _, pts = bode_data(m)
+        d["points_data"] = pts
+        if args.output:
+            with open(args.output, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["freq_hz", "gain_db", "phase_deg", "flags"])
+                for p in pts:
+                    w.writerow([p["freq_hz"], p["gain_db"], p["phase_deg"], p["flags"]])
+            d["file"] = args.output
+            del d["points_data"]
+    emit(args, d, f"Bode {d['state']}: {d['measured']}/{d['points']} points"
+         + (f", saved {d['file']}" if d.get("file") else ""))
+
+
+def cmd_counter(m, args):
+    m.ensure("scope", not args.no_switch)
+    d = {}
+    for ch in channels_arg(args.ch):
+        d[f"ch{ch}_hz"] = fnum(m.query(f"CHAN{ch}:FCNT?"))
+        m.errors()
+    d["quality"] = m.query("MEAS:FCNT:QUAL?")
+    emit(args, d, "  ".join(f"{k}: {eng(v, 'Hz', 7)}" for k, v in d.items() if k != "quality")
+         + f"  ({d['quality']})")
+
+
+def cmd_sys(m, args):
+    sets = [("SYST:POW:TIM", args.power_off), ("SYST:DISP:TIM", args.display_off),
+            ("SYST:DISP:DIM", args.dim), ("SYST:CLOC:MODE", args.clock)]
+    for cmd, v in sets:
+        if v is not None:
+            m.must(f"{cmd} {v}")
+    if args.remote is not None:
+        m.must(f"SYST:REM {'ON' if args.remote else 'OFF'}")
+    if args.parallel is not None:
+        m.write(f"SYST:PAR {'ON' if args.parallel else 'OFF'}")
+        time.sleep(1.0)  # turning it on from the DMM profile can re-enumerate USB
+        m.reconnect(wait=20.0)
+    d = {"power_off_min": int(m.query("SYST:POW:TIM?")), "display_off_s": int(m.query("SYST:DISP:TIM?")),
+         "dim_pct": int(m.query("SYST:DISP:DIM?")), "remote": m.query("SYST:REM?") == "1",
+         "clock_mhz": int(m.query("SYST:CLOC:MODE?")), "parallel": m.query("SYST:PAR?") == "1"}
+    if args.diag:
+        for k, q in (("stalls", "SYST:STAL?"), ("boot_ms", "SYST:BOOT?"), ("performance", "SYST:PERF?"),
+                     ("memory", "SYST:MEM?")):
+            d[k] = m.query(q)
+    emit(args, d)
+
+
+def cmd_cal(m, args):
+    d = {"state": m.query("SYST:CAL:STAT?"), "factory_format": m.query("SYST:CAL:FACT:FORM?"),
+         "factory": m.query("SYST:CAL:FACT?")}
+    m.errors()
+    emit(args, d)
+
+
 # ---------------------------------------------------------------- CLI
 
 EXAMPLES = {
@@ -1237,7 +1713,7 @@ EXAMPLES = {
     "info": ["zt info", "zt -j info | jq .firmware"],
     "mode": ["zt mode", "zt mode scope", "zt mode dmm"],
     "dmm": ["zt dmm", "zt -j dmm", "zt dmm -f vac", "zt dmm -f res --ranges", "zt dmm -r 2",
-            "zt dmm --rel on"],
+            "zt dmm --rel on", "zt dmm --hold-mode STAB", "zt dmm -f temp --tc-type J --cold-junction 22"],
     "dmm-stats": ["zt dmm-stats", "zt dmm-stats --reset"],
     "log": ["zt log -d 10m -i 0.5 -o volts.csv", "zt -j log -f adc -d 30s -q",
             "zt log -n 20", "zt log -f temp -d 2h -i 10 -o temp.csv"],
@@ -1250,13 +1726,30 @@ EXAMPLES = {
     "record": ["zt record -o caps/ -d 60 -i 2", "zt record -o glitches/ --single -n 20 --peak"],
     "scope": ["zt scope status", "zt scope settings", "zt scope run", "zt scope single",
               "zt scope set --tdiv 1ms --vdiv1 500mV --trig-level 1.2",
-              "zt scope set --on2 off --mdep 16k", "zt scope set --trig-src 2 --trig-slope NEG"],
+              "zt scope set --on2 off --mdep 16k", "zt scope set --trig-src 2 --trig-slope NEG",
+              "zt scope set --trig-mode PULS --trig-when LESS --trig-tmax 10us"],
     "fft": ["zt fft", "zt fft -o fft.csv --top 10"],
     "shot": ["zt shot", "zt shot screen.png"],
-    "gen": ["zt gen", "zt gen --func SQU --freq 1k --duty 25", "zt gen --on", "zt gen --off"],
     "files": ["zt files", "zt files CAPTURES"],
     "pull": ["zt pull SCREENSHOTS/SHOT0001.PNG", "zt pull CAPTURES/CAP0001.CSV.GZ ./"],
-    "decode": ["zt decode", "zt decode --proto UART", "zt decode --data -o uart.csv"],
+    "decode": ["zt decode", "zt decode --proto UART --set UART:BAUD=9600", "zt decode --data -o uart.csv",
+               "zt decode --save"],
+    "menu": ["zt menu dmm", "zt menu dmm LOGINTERVAL '10 s'", "zt menu display FFTWINDOW Hann",
+             "zt menu dmm RESETSTATISTICS --run", "zt -j menu ch1 PROBE"],
+    "settings": ["zt settings", "zt settings display.brightness", "zt settings display.brightness 65",
+                 "zt settings display.language --keys"],
+    "key": ["zt key F1", "zt key HOLD", "zt key F1 --ms 1200"],
+    "action": ["zt action savecsv", "zt action centerchannels"],
+    "rec": ["zt rec start", "zt rec stop", "zt -j rec status", "zt -j rec pull -o run1.csv",
+            "zt rec start --session --interval '10 s' --duration '1 h'", "zt rec stop --session"],
+    "rm": ["zt rm LOGS/DMM00001.CSV --yes"],
+    "bode": ["zt bode status", "zt menu bode", "zt menu bode START '10 Hz'",
+             "zt bode run --yes --wait 5m -o bode.csv", "zt bode data -o bode.csv", "zt bode exit"],
+    "counter": ["zt counter", "zt -j counter -c 1"],
+    "sys": ["zt sys", "zt sys --power-off 0", "zt -j sys --diag"],
+    "cal": ["zt -j cal"],
+    "gen": ["zt gen", "zt gen --func SQU --freq 1k --duty 25", "zt gen --on", "zt gen --off",
+            "zt gen --arb table.csv --arb-rate 20k --func ARB", "zt gen --startup OFF"],
     "scpi": ["zt scpi '*IDN?'", "zt scpi 'TRIG:STAT?' 'ACQ:SRAT?'", "zt scpi 'TRIG:SWE NORM'",
              "zt scpi 'DISP:DATA?' --raw-out screen.bmp"],
     "guide": ["zt guide"],
@@ -1299,7 +1792,42 @@ Always add -j for JSON. One JSON object per line; errors are {"error": "..."} wi
   "Frequency / Vpp of a signal"   zt -j meas -c 1  (if freq_hz is null: zt scope set --tdiv to fit
                                   a few periods, then retry; zt shot to see the screen)
   "Catch a glitch"                zt scope set --trig-slope NEG --trig-level V; zt -j wave --single --peak
+  "Pulse shorter than 10 us"      zt scope set --trig-mode PULS --trig-when LESS --trig-tmax 10us
+  "Measure a floating circuit"    see "Recording on the meter" below: the meter must be off USB
+  "Change any on-screen option"   zt menu <menu> (lists rows), zt menu <menu> ROW VALUE
   Anything else                   zt scpi 'CMD?'  (SCPI reference: OpenOSC wiki "SCPI Reference")
+
+## Recording on the meter (rec) - measurements with USB unplugged
+  The meter records by itself, so the USB cable can be unplugged while it measures. Use this for
+  anything floating or tied to another ground (supply outputs, mains-side circuits): with USB in,
+  the probe COM is connected to the PC ground.
+    zt -j rec start            # every reading -> LOGS/DMMnnnnn.CSV (~3/s, up to 1 MiB, ~80 min)
+    -> ask the user to unplug USB, make the measurement, plug USB back in
+    zt -j rec stop             # finishes the file; JSON "file"
+    zt -j rec pull -o run.csv  # downloads the newest LOGS file and summarizes it
+  Long runs: zt rec start --session --interval '10 s' --duration '8 h' (statistics per interval,
+  or --mode Event --band '5.0 %' to keep only changes; stop with zt rec stop --session).
+  pull JSON: kind "dmm" -> readings, duration_s, status_counts, quantity, unit, summary
+  {min,max,mean,stdev,...}; kind "session" -> records, meta (end, elapsed_s, min, max, avg ...).
+  Timestamps are seconds since the meter's boot (dmm) or since the session start: no clock.
+  While a log runs the meter does not power itself off. Switching to the scope screen (any
+  scope command) ends a session log.
+  The session start/stop row is a toggle SCPI cannot read; zt rec checks the LOGS folder to
+  detect a session it started or stopped by mistake and corrects it.
+
+## Menus, settings, keys (everything the panel can do)
+  zt menu dmm|display|ch1|ch2|acq|meas|bode|colors|*-layout   # list rows and values
+  zt menu dmm LOGINTERVAL '10 s'      # a choice by name (JSON lists "choices"), or index/number/on/off
+  zt menu dmm RESETSTATISTICS --run   # action rows
+  zt settings [PATH [VALUE]]          # settings.json values (zt settings lists every path)
+  zt key F1 [--ms 1200]               # press a panel key (F1-F4 MENU UP DOWN LEFT RIGHT MODE HOLD AUTO REL)
+  zt sys [--power-off 0]              # idle timers, remote, clock, parallel; --diag
+  zt counter                          # hardware frequency counter
+  zt bode status|open|run|stop|data|save|exit; setup rows: zt menu bode
+  zt gen --arb table.csv --arb-rate 20k   # load an arbitrary table (2-1024 codes 0-4095)
+  zt decode --proto UART --set UART:BAUD=9600 --data
+  zt files LOGS / zt pull LOGS/X.CSV / zt rm LOGS/X.CSV --yes
+  zt cal                              # calibration status (read only)
 
 ## Gotchas
   - Only one program can use the meter: close zoyi_gui / browser panel if you get "in use".
@@ -1307,10 +1835,15 @@ Always add -j for JSON. One JSON object per line; errors are {"error": "..."} wi
   - meas freq_hz/duty are null without a periodic signal in the window; that is not an error.
   - wave --single waits for a real trigger; a timeout means check source/level/slope.
   - fft needs the FFT view enabled on the meter.
+  - Menu rows of the other screen answer "unavailable" (DMM rows need the DMM screen); Bode
+    setup rows need the Bode panel open (zt menu bode opens it, zt bode exit closes it).
+  - zt key MODE switches screens and reconnects USB.
 
 ## Safety (do not skip)
   - USB is NOT isolated from the probes: never measure mains/floating circuits while on USB.
-  - Never turn the generator on (zt gen --on) unless the user asked for it.
+  - Never turn the generator on (zt gen --on) or run a Bode sweep (it drives the generator)
+    unless the user asked for it.
+  - zt rm deletes files on the meter: only when the user asked (needs --yes).
   - Do not send SYST:REC, firmware (MMEM:UPL*) or calibration (SYST:CAL*) commands unless asked.
 """
 
@@ -1322,7 +1855,10 @@ SKILL_DESCRIPTION = (
     "using the `zt` CLI: multimeter readings (DC/AC voltage, current, resistance, capacitance, "
     "continuity, diode, temperature), logging readings over time to CSV with min/max/mean, "
     "oscilloscope measurements (frequency, Vpp, RMS, duty cycle), waveform capture and recording, "
-    "scope settings and triggers, screenshots of the meter's screen, FFT, signal generator. "
+    "scope settings and triggers (pulse, runt, slope, video), frequency counter, screenshots of the "
+    "meter's screen, FFT, Bode plots, signal generator with arbitrary waveforms, protocol decoders, "
+    "recording on the meter with USB unplugged (floating measurements), every on-screen menu and "
+    "setting. "
     "Use when the user asks to measure, probe, log, monitor, scope or check a voltage, rail, "
     "battery, current, resistance or signal on their bench, or mentions zt, ZT-703S, ZOYI, "
     "OpenOSC, scopemeter, multimeter, DMM or oscilloscope."
@@ -1441,6 +1977,12 @@ def build_parser():
     s.add_argument("--hold", type=lambda x: x.lower() in ("1", "on", "true"), help="on/off")
     s.add_argument("--rel", type=lambda x: x.lower() in ("1", "on", "true"), help="on/off")
     s.add_argument("--ranges", action="store_true", help="also list the full-scale range values")
+    s.add_argument("--hold-mode", choices=["MAN", "DEL", "STAB", "AUTO"],
+                   help="what HOLD does: manual, delayed, on a stable reading, auto (re-holds)")
+    s.add_argument("--tc-type", choices=list("BEJKNRST"), help="thermocouple type for -f temp")
+    s.add_argument("--cold-junction", metavar="DEGC|NONE",
+                   help="manual cold junction in °C (-50 to 100), NONE for the meter's choice")
+    s.add_argument("--temp-unit", choices=["C", "F"], help="unit on the screen (readings stay °C)")
 
     s = sp("dmm-stats", "the meter's own min/max/avg statistics")
     s.add_argument("--reset", action="store_true")
@@ -1516,6 +2058,22 @@ def build_parser():
     s.add_argument("--trig-pos", type=float, metavar="PCT", help="trigger position")
     s.add_argument("--mdep", type=si, metavar="PTS", help="memory depth per channel, e.g. 16k")
     s.add_argument("--roll", type=lambda x: x.lower() in ("1", "on", "true"), metavar="on|off")
+    s.add_argument("--trig-mode", choices=["EDGE", "PULS", "RUNT", "SLOP", "VID"],
+                   help="edge, pulse width, runt, slope (rise/fall time), video")
+    s.add_argument("--trig-when", choices=["ANY", "LESS", "GRE", "INS", "OUTS"],
+                   help="time condition of pulse/runt/slope triggers")
+    s.add_argument("--trig-tmin", type=si, metavar="S", help="lower time limit, e.g. 10us")
+    s.add_argument("--trig-tmax", type=si, metavar="S", help="upper time limit")
+    s.add_argument("--trig-high", type=si, metavar="V", help="upper level of runt/slope")
+    s.add_argument("--trig-low", type=si, metavar="V", help="lower level of runt/slope")
+    s.add_argument("--trig-pol", choices=["POS", "NEG"], help="polarity of pulse/runt/slope")
+    s.add_argument("--nrej", type=lambda x: x.lower() in ("1", "on", "true"), metavar="on|off", help="trigger noise reject")
+    s.add_argument("--video-std", choices=["PAL", "NTSC"])
+    s.add_argument("--video-sync", choices=["FIEL", "ODD", "EVEN", "ALIN", "LINE"])
+    s.add_argument("--video-line", type=int, help="1-625 (PAL) or 1-525 (NTSC), with --video-sync LINE")
+    s.add_argument("--interleave", choices=["ON", "OFF", "AUTO"], help="CH1 interleave (double rate)")
+    for ch in (1, 2):
+        s.add_argument(f"--bwl{ch}", type=lambda x: x.lower() in ("1", "on", "true"), metavar="on|off", help=f"CH{ch} bandwidth limit")
 
     s = sp("fft", "spectrum shown by the scope's FFT view")
     s.add_argument("-o", "--output", help="CSV file")
@@ -1528,6 +2086,13 @@ def build_parser():
     s.add_argument("--func", help="SIN SQU TRI HALF POS RAMP ARB")
     s.add_argument("--freq", type=si, help="e.g. 1k")
     s.add_argument("--duty", type=float, help="square duty %%")
+    s.add_argument("--startup", choices=["OFF", "REST"], help="output at power-on: off or restore")
+    s.add_argument("--level", choices=["DED", "LOW", "HIGH", "CUST"], help="level profile (ZT703S)")
+    s.add_argument("--low-code", type=int, metavar="0-4095", help="DAC code of the low level (CUST)")
+    s.add_argument("--high-code", type=int, metavar="0-4095", help="DAC code of the high level (CUST)")
+    s.add_argument("--drive", choices=["FACT", "PWM"], help="square drive: factory (DAC below 1 kHz) or PWM")
+    s.add_argument("--arb", metavar="FILE", help="load an arbitrary table: 2-1024 codes 0-4095 (text/CSV)")
+    s.add_argument("--arb-rate", type=si, metavar="S/s", help="arbitrary table sample rate")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--on", action="store_true", help="turn the output on")
     g.add_argument("--off", action="store_true", help="turn the output off")
@@ -1544,6 +2109,65 @@ def build_parser():
                                    "WS2812 IR MDIO, or OFF")
     s.add_argument("--data", action="store_true", help="print the decoded events (CSV)")
     s.add_argument("-o", "--output", help="save decoded CSV to a file")
+    s.add_argument("--set", action="append", metavar="KEY=VALUE",
+                   help="decoder setting, e.g. UART:BAUD=9600, SPI:MODE=1, THR:CHAN1=1.65 (repeatable)")
+    s.add_argument("--save", action="store_true", help="save the decoded CSV on the meter (DECODE/)")
+
+    s = sp("menu", "read or set any on-screen menu row (display, channel, DMM, logging, Bode setup ...)")
+    s.add_argument("menu", choices=list(MENUS))
+    s.add_argument("row", nargs="?", help="row token, e.g. FFTWINDOW, LOGGING (omit: list all rows)")
+    s.add_argument("value", nargs="?", help="choice name (e.g. 'Hann', '10 s'), index, number or on/off")
+    s.add_argument("--run", action="store_true", help="run an action row (e.g. RESETSTATISTICS)")
+
+    s = sp("settings", "read or write settings.json values by path (SYST:SET)")
+    s.add_argument("path", nargs="?", help="e.g. display.brightness (omit: list all paths)")
+    s.add_argument("value", nargs="?", help="new value, e.g. 65, true, OFF")
+    s.add_argument("--keys", action="store_true", help="list the paths under PATH or the choices of it")
+
+    s = sp("key", "press a front-panel key")
+    s.add_argument("key", type=str.upper, choices=KEYS)
+    s.add_argument("--ms", type=int, default=100, help="hold time in ms (default 100)")
+    s.add_argument("--yes", action="store_true", help="required to hold REL for 1 s or more (power-off)")
+
+    s = sp("action", "run an Analyze action on the scope (savecsv/saveraw store the capture on the meter)")
+    s.add_argument("action", type=str.lower, choices=ANALYZE_ACTIONS)
+
+    s = sp("rec", "record on the meter itself (no USB needed while it runs): start, stop, status, pull")
+    s.add_argument("action", choices=["start", "stop", "status", "pull"])
+    s.add_argument("file", nargs="?", help="pull: LOGS file name (default: the newest)")
+    s.add_argument("--session", action="store_true",
+                   help="session log (interval statistics or events) instead of every reading")
+    s.add_argument("--mode", help="session: Interval or Event")
+    s.add_argument("--interval", help="session interval: 1 s 2 s 5 s 10 s 30 s 1 min 2 min 5 min 10 min")
+    s.add_argument("--duration", help="session length: 1 min 5 min 10 min 30 min 1 h 2 h 4 h 8 h 12 h 1 d 2 d 7 d")
+    s.add_argument("--band", help="event band: 0.1 %% ... 50.0 %%")
+    s.add_argument("-o", "--output", help="pull: local file (default: the file name)")
+
+    s = sp("rm", "delete a file on the meter")
+    s.add_argument("path", help="FOLDER/FILENAME as listed by zt files")
+    s.add_argument("--yes", action="store_true", help="required")
+
+    s = sp("bode", "Bode sweep (gain/phase vs frequency): status, run, stop, data, save (setup: zt menu bode)")
+    s.add_argument("action", choices=["status", "open", "run", "stop", "data", "save", "exit"],
+                   help="open/exit the Bode panel (setup rows need it open), save = CSV on the meter (FRA/)")
+    s.add_argument("--wait", type=duration, help="run: wait up to this long for the sweep to end")
+    s.add_argument("-o", "--output", help="CSV file for the points")
+    s.add_argument("--yes", action="store_true", help="required for run (drives the generator output)")
+
+    s = sp("counter", "hardware frequency counter per channel")
+    s.add_argument("-c", "--ch", default="all", help="1, 2 or 1,2 (default both)")
+
+    s = sp("sys", "idle timers, remote mode, clock, parallel mode; --diag for stalls/boot/memory")
+    s.add_argument("--power-off", type=int, metavar="MIN", help="auto power-off: 0 (off), 15, 30, 60")
+    s.add_argument("--display-off", type=int, metavar="S", help="backlight timeout: 0, 30, 60, 120")
+    s.add_argument("--dim", type=int, metavar="PCT", help="dimmed brightness: 0, 5, 10, 15, 20, 25")
+    s.add_argument("--remote", type=lambda x: x.lower() in ("1", "on", "true"), metavar="on|off", help="remote mode (panel locked)")
+    s.add_argument("--clock", type=int, choices=[200, 280, 360], help="performance profile in MHz")
+    s.add_argument("--parallel", type=lambda x: x.lower() in ("1", "on", "true"), metavar="on|off",
+                   help="scope, DMM and generator in one session")
+    s.add_argument("--diag", action="store_true", help="also stalls, boot times, performance, memory")
+
+    sp("cal", "calibration status and the factory record (read only)")
 
     s = sp("scpi", "send raw SCPI (queries end in ?; commands print 'ok' or the error)")
     s.add_argument("commands", nargs="+")
@@ -1574,7 +2198,9 @@ def main(argv=None):
               "log": cmd_log, "meas": cmd_meas, "meas-log": cmd_meas_log, "wave": cmd_wave,
               "record": cmd_record, "scope": cmd_scope, "fft": cmd_fft, "shot": cmd_shot,
               "gen": cmd_gen, "files": cmd_files, "pull": cmd_pull, "decode": cmd_decode,
-              "scpi": cmd_scpi}[args.cmd]
+              "scpi": cmd_scpi, "menu": cmd_menu, "settings": cmd_settings, "key": cmd_key,
+              "action": cmd_action, "rec": cmd_rec, "rm": cmd_rm, "bode": cmd_bode,
+              "counter": cmd_counter, "sys": cmd_sys, "cal": cmd_cal}[args.cmd]
         fn(m, args)
         return 0
     except ZtError as e:
