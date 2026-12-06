@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+"""kq - KUAIQU / Nice-Power bench PSU control over its TTL UART header
+
+Drives KUAIQU / Nice-Power / Borui-board supplies (tested: control PCB BR300-CKXS REV 1.27,
+firmware U4.0) through a USB-UART adapter on the TTL header (GND/RX/TX), 9600 8N1, ASCII frames
+'<' + 11 chars + '>'.
+
+Examples
+  kq find                          list USB-serial adapters
+  kq info                          firmware and port
+  kq read                          voltage, current, power, mode, inferred output status
+  kq set -V 5 -I 0.5               set voltage and current limit
+  kq output on --yes               switch the output on
+  kq log -d 10m -i 1 -o out.csv    log readings for 10 minutes
+
+AI agents: start with 'kq guide' (workflows, JSON fields, safety) and
+'kq -j commands' (every command and option as JSON). Add -j to any command for JSON.
+Run 'kq <command> -h' for the options and examples of each command.
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import signal
+import sys
+import time
+from datetime import datetime, timezone
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    sys.exit("kq needs pyserial: pacman -S python-pyserial (or pip install pyserial)")
+
+TOOL = "kq"
+
+# ---------------------------------------------------------------- device settings
+# The supply itself has no USB: these are common USB-UART adapters. Each candidate port is
+# confirmed with the firmware query before use.
+USB_IDS = [
+    (0x1a86, 0x7523),   # CH340
+    (0x10c4, 0xea60),   # CP2102 (built into SPPS models with a USB port)
+    (0x0403, 0x6001),   # FT232R
+    (0x067b, 0x2303),   # PL2303
+]
+MANUFACTURER_PREFIX = None
+# Only 9600 is used: frames sent at other baud rates arrive as garbage and have left the
+# supply's UART unresponsive until a power cycle.
+BAUD = 9600
+ENV_PORT = "KQ_PORT"
+
+# Function codes (second character of a frame).
+F_SET_V, F_READ_V, F_SET_I, F_READ_I = "1", "2", "3", "4"
+F_LOCK_BUTTONS, F_FIRMWARE, F_ON, F_OFF, F_PANEL = "5", "6", "7", "8", "9"
+F_OCP, F_OVP = "Q", "R"     # undocumented, found by probing firmware U4.0
+READ_ONLY = {F_READ_V, F_READ_I, F_FIRMWARE}
+
+
+# ---------------------------------------------------------------- generic helpers
+
+class ToolError(Exception):
+    """Expected failures: printed as 'kq: msg' (or {"error": msg} with -j), exit 1."""
+
+
+SI = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0,
+      "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}
+
+
+def si(text):
+    """'1ms' -> 0.001, '500mV' -> 0.5, '2k' -> 2000"""
+    m = re.fullmatch(r"\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?)\s*([pnuµmkKMG]?)[A-Za-z%]*\s*",
+                     str(text))
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    return float(m.group(1)) * SI[m.group(2)]
+
+
+def duration(text):
+    """'90' / '90s' / '10m' / '2h' / '1h30m' -> seconds"""
+    t = str(text).strip().lower()
+    if re.fullmatch(r"[0-9]*\.?[0-9]+", t):
+        return float(t)
+    total, pos = 0.0, 0
+    for m in re.finditer(r"([0-9]*\.?[0-9]+)\s*(ms|s|m|h|d)", t):
+        if m.start() != pos:
+            break
+        total += float(m.group(1)) * {"ms": 1e-3, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+        pos = m.end()
+    if pos == 0 or pos != len(t):
+        raise argparse.ArgumentTypeError(f"not a duration: {text!r} (e.g. 30s, 10m, 2h)")
+    return total
+
+
+def fnum(s):
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(v) else v
+
+
+def eng(v, unit="", digits=4):
+    """1.2345e-3, 'V' -> '1.2345 mV'"""
+    if v is None:
+        return "--"
+    if v == 0:
+        return f"0 {unit}".strip()
+    for exp, pre in ((1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"),
+                     (1e-6, "µ"), (1e-9, "n"), (1e-12, "p")):
+        if abs(v) >= exp * 0.9999:
+            return f"{v / exp:.{digits}g} {pre}{unit}".strip()
+    return f"{v:.{digits}g} {unit}".strip()
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
+
+
+def emit(args, data, text=None):
+    """JSON with -j, else `text`, else a key/value listing."""
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    elif text is not None:
+        print(text)
+    elif isinstance(data, dict):
+        w = max((len(k) for k in data), default=0)
+        for k, v in data.items():
+            print(f"{k:<{w}}  {v}")
+    else:
+        print(data)
+
+
+class Stop:
+    """Ctrl+C / SIGTERM set Stop.flag so long loops finish and still write their summary."""
+    flag = False
+
+    @classmethod
+    def install(cls):
+        def handler(*_):
+            cls.flag = True
+        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGTERM, handler)
+
+
+class Summary:
+    """Running min/max/mean/stdev of a series (None values are counted as invalid)."""
+
+    def __init__(self):
+        self.n, self.bad, self.sum, self.sum2 = 0, 0, 0.0, 0.0
+        self.min = self.max = self.first = self.last = None
+
+    def add(self, v):
+        if v is None:
+            self.bad += 1
+            return
+        self.n += 1
+        self.sum += v
+        self.sum2 += v * v
+        self.min = v if self.min is None else min(self.min, v)
+        self.max = v if self.max is None else max(self.max, v)
+        self.first = v if self.first is None else self.first
+        self.last = v
+
+    def result(self):
+        mean = self.sum / self.n if self.n else None
+        sd = math.sqrt(max(0.0, self.sum2 / self.n - mean * mean)) if self.n else None
+        return {"count": self.n, "invalid": self.bad, "min": self.min, "max": self.max,
+                "mean": mean, "stdev": sd, "first": self.first, "last": self.last}
+
+
+def open_csv(path, header):
+    """Append-mode CSV writer; writes the header only to a new/empty file."""
+    if not path or path == "-":
+        return None, None
+    new = not os.path.exists(path) or os.path.getsize(path) == 0
+    f = open(path, "a", newline="")
+    w = csv.writer(f)
+    if new:
+        w.writerow(header)
+        f.flush()
+    return f, w
+
+
+# ---------------------------------------------------------------- device access
+
+def candidate_ports():
+    out = []
+    for p in list_ports.comports():
+        if p.vid is None:          # legacy /dev/ttyS* and other non-USB ports: use --port for those
+            continue
+        if USB_IDS and (p.vid, p.pid) not in USB_IDS:
+            continue
+        if MANUFACTURER_PREFIX and not (p.manufacturer or "").startswith(MANUFACTURER_PREFIX):
+            continue
+        out.append({"port": p.device, "serial": p.serial_number, "product": p.product,
+                    "manufacturer": p.manufacturer, "vid": p.vid, "pid": p.pid})
+    return sorted(out, key=lambda d: d["port"])
+
+
+class Device:
+    def __init__(self, port=None, timeout=3.0, verbose=False, identify=True):
+        self.timeout = timeout
+        self.identify = identify
+        self.verbose = verbose
+        self.s = None
+        self.port = None
+        self.ident = None
+        self.want_port = port or os.environ.get(ENV_PORT)
+        self.open()
+
+    def open(self, wait=0.0):
+        ports = [self.want_port] if self.want_port else [c["port"] for c in candidate_ports()]
+        end = time.time() + wait
+        while True:
+            errors = []
+            for port in ports:
+                try:
+                    self._connect(port)
+                    return
+                except ToolError as e:
+                    errors.append(f"{port}: {e}")
+            if time.time() >= end:
+                break
+            time.sleep(0.5)
+        if not ports:
+            raise ToolError("no USB-UART adapter found (check USB, or pass --port)")
+        raise ToolError("no supply answered: " + "; ".join(errors)
+                        + " (check GND/TX/RX wiring and that the supply is on)")
+
+    def _connect(self, port):
+        try:
+            self.s = serial.Serial(port, BAUD, timeout=0.05, exclusive=True)
+        except serial.SerialException as e:
+            raise ToolError(f"cannot open ({e})") from e
+        self.s.reset_input_buffer()
+        if not self.identify:
+            self.port = port
+            return
+        try:
+            reply = self.query(F_FIRMWARE)
+        except ToolError:
+            self.close()
+            raise
+        self.port, self.ident = port, firmware_text(reply)
+
+    def close(self):
+        if self.s:
+            try:
+                self.s.close()
+            except Exception:
+                pass
+        self.s = None
+
+    def reconnect(self, wait=20.0):
+        self.close()
+        time.sleep(0.5)
+        self.open(wait=wait)
+
+    def send(self, frame):
+        if len(frame) != 13 or frame[0] != "<" or frame[-1] != ">":
+            raise ToolError(f"bad frame {frame!r}: must be '<' + 11 characters + '>'")
+        if self.verbose:
+            print(f"-> {frame}", file=sys.stderr)
+        self.s.reset_input_buffer()
+        self.s.write(frame.encode("ascii"))
+        self.s.flush()
+
+    def frames(self, seconds):
+        """Yield (time, frame payload) for every frame received within `seconds`."""
+        buf = b""
+        end = time.time() + seconds
+        while time.time() < end and not Stop.flag:
+            buf += self.s.read(64)
+            while b">" in buf:
+                head, buf = buf.split(b">", 1)
+                if b"<" in head:
+                    payload = head[head.rindex(b"<") + 1:].decode("ascii", "replace")
+                    if self.verbose:
+                        print(f"<- <{payload}>", file=sys.stderr)
+                    yield time.time(), payload
+
+    def receive(self, func):
+        """Reply whose function digit is `func`. Late replies to earlier frames (the supply
+        lags by up to ~3 s while its panel is in use) are skipped."""
+        for _, payload in self.frames(self.timeout):
+            if len(payload) == 11 and payload[1] == func:
+                return payload
+        raise ToolError(f"no reply to function {func} within {self.timeout:g} s")
+
+    def query(self, func, data="000000000"):
+        self.send(f"<0{func}{data}>")
+        return self.receive(func)
+
+    def command(self, func, data="000000000"):
+        """Frame whose reply is not needed: 07/08 answer <17OK...>/<18OK...>; 5, Q, R do not answer."""
+        self.send(f"<0{func}{data}>")
+        time.sleep(0.1)
+
+
+def firmware_text(payload):
+    fw = payload[2:].rstrip("0")
+    return fw + "0" if fw.endswith(".") else fw
+
+
+def value_data(x, what):
+    milli = round(x * 1000)
+    if not 0 <= milli <= 999999:
+        raise ToolError(f"{what} out of range: {x}")
+    return f"{milli:06d}000"
+
+
+def robust(dev, fn):
+    """Run fn(); if the USB link dropped, reconnect once and retry."""
+    try:
+        return fn()
+    except (serial.SerialException, OSError, ToolError) as e:
+        print(f"! link problem ({e}); reconnecting", file=sys.stderr)
+        dev.reconnect(wait=30.0)
+        return fn()
+
+
+# ---------------------------------------------------------------- measurements
+
+I_EPS = 0.002      # A: below this no current is flowing
+V_ZERO = 0.05      # V: output fully discharged
+V_STEADY = 0.010   # V: max change between samples for a held (tripped) output
+
+
+def sample(dev):
+    v = dev.query(F_READ_V)
+    i = dev.query(F_READ_I)
+    return {"time": now_iso(), "voltage": int(v[2:8]) / 1000, "current": int(i[2:8]) / 1000,
+            "mode": "cc" if i[0] == "C" else "cv"}
+
+
+class StatusTracker:
+    """Output state inferred from readings; the supply has no status query.
+    on   = flag CV
+    cc   = flag CC with current flowing (current-limited)
+    off  = flag CC, no current, voltage ~0 or decaying (output capacitors discharge slowly)
+    trip = flag CC, no current, voltage held steady near the last on-voltage for 3 samples
+           (seen on OCP trips; the panel shows OCP/OVP and beeps)"""
+
+    def __init__(self, samples=3):
+        self.hist, self.n, self.last_on_v = [], samples, None
+
+    def update(self, d):
+        v, i = d["voltage"], d["current"]
+        if d["mode"] == "cv" or i > I_EPS:
+            self.last_on_v, self.hist = v, []
+            return "on" if d["mode"] == "cv" else "cc"
+        self.hist = (self.hist + [v])[-self.n:]
+        if v < V_ZERO:
+            return "off"
+        steady = len(self.hist) == self.n and max(self.hist) - min(self.hist) <= V_STEADY
+        held = self.last_on_v is None or abs(v - self.last_on_v) <= max(0.05, 0.02 * self.last_on_v)
+        return "trip" if steady and held else "off"
+
+
+def read_value(dev, tracker=None, settle=False):
+    """One reading with status. settle=True takes 3 samples so 'trip' can be told from 'off'."""
+    tracker = tracker or StatusTracker()
+    d = sample(dev)
+    status = tracker.update(d)
+    while settle and status in ("off", "trip") and d["voltage"] >= V_ZERO and len(tracker.hist) < tracker.n:
+        time.sleep(0.3)
+        d = sample(dev)
+        status = tracker.update(d)
+    return {**d, "power": round(d["voltage"] * d["current"], 6), "status": status}
+
+
+def fmt_reading(d):
+    return (f"{d['status']:<4}  {d['voltage']:7.3f} V  {d['current']:6.3f} A  "
+            f"{d['power']:7.3f} W  {d['mode'].upper()}")
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_find(args):
+    found = candidate_ports()
+    if args.json:
+        print(json.dumps(found))
+    elif not found:
+        print("no USB-UART adapters found")
+    else:
+        for c in found:
+            print(f"{c['port']}  {c['manufacturer'] or ''} {c['product'] or ''}  serial {c['serial']}")
+
+
+def cmd_info(dev, args):
+    emit(args, {"port": dev.port, "firmware": dev.ident, "baud": BAUD})
+
+
+def cmd_read(dev, args):
+    d = read_value(dev, settle=True)
+    emit(args, d, fmt_reading(d))
+
+
+def cmd_set(dev, args):
+    if args.voltage is None and args.current is None:
+        raise ToolError("give -V/--voltage and/or -I/--current")
+    if not args.yes:
+        st = read_value(dev, settle=True)["status"]
+        if st in ("on", "cc"):
+            raise ToolError("output is on: changing it needs --yes")
+    out = {}
+    dev.query(F_PANEL, "100000000")          # remote mode: set commands are accepted in it
+    try:
+        for func, val, key in ((F_SET_V, args.voltage, "voltage"), (F_SET_I, args.current, "current")):
+            if val is None:
+                continue
+            r = dev.query(func, value_data(val, key))
+            if "OK" not in r:
+                raise ToolError(f"{key} not accepted: <{r}>")
+            out[key] = val
+    finally:
+        if not args.keep_remote:
+            dev.query(F_PANEL, "200000000")
+    emit(args, {"set": out, "panel": "remote" if args.keep_remote else "local"},
+         "set " + ", ".join(f"{k} {v:g} {'V' if k == 'voltage' else 'A'}" for k, v in out.items()))
+
+
+def cmd_output(dev, args):
+    if args.state == "on" and not args.yes:
+        raise ToolError("switching the output on needs --yes")
+    dev.command(F_ON if args.state == "on" else F_OFF)
+    forced = False
+    if args.state == "off":
+        time.sleep(0.3)
+        if sample(dev)["mode"] == "cv":
+            # Output stage forced on by the factory codes M, ';' or ':' (panel shows OFF):
+            # 08 alone leaves it live, 07 followed by 08 switches it off.
+            forced = True
+            dev.command(F_ON)
+            time.sleep(0.5)
+            dev.command(F_OFF)
+    tr = StatusTracker()
+    d = read_value(dev, tr)
+    t0 = time.time()
+    # soft start takes ~1 s; the output caps discharge over several seconds after 'off'
+    while time.time() - t0 < 2.5 and (d["status"] == "on") != (args.state == "on"):
+        time.sleep(0.3)
+        d = read_value(dev, tr)
+    out = {"output": args.state, "reading": d}
+    if args.state == "off":
+        out["forced_stage_ended"] = forced
+    emit(args, out, f"output {args.state}: {fmt_reading(d)}"
+         + ("  (output stage was forced on; ended with 07+08)" if forced else ""))
+
+
+def cmd_panel(dev, args):
+    dev.query(F_PANEL, "100000000" if args.state == "lock" else "200000000")
+    emit(args, {"panel": "remote" if args.state == "lock" else "local"},
+         "panel locked (remote mode)" if args.state == "lock" else "panel unlocked (local mode)")
+
+
+def cmd_lock_buttons(dev, args):
+    if not args.yes:
+        raise ToolError("locks the OUTPUT/OVP/OCP buttons until a power cycle; needs --yes")
+    dev.command(F_LOCK_BUTTONS)
+    emit(args, {"buttons": "locked", "unlock": "power cycle"},
+         "OUTPUT/OVP/OCP buttons locked until the supply is power-cycled")
+
+
+def cmd_protect(dev, args):
+    """ovp/ocp: switch the protection on with a threshold. No reply; there is no off command."""
+    if not args.yes:
+        raise ToolError(f"switching {args.cmd.upper()} on needs --yes (it can trip the output "
+                        "at once; only the panel switches it off or clears a trip)")
+    func, unit = (F_OVP, "V") if args.cmd == "ovp" else (F_OCP, "A")
+    dev.command(func, value_data(args.threshold, args.cmd + " threshold"))
+    time.sleep(0.5)
+    d = read_value(dev, settle=True)
+    emit(args, {args.cmd: "on", "threshold": args.threshold, "reading": d},
+         f"{args.cmd.upper()} on at {args.threshold:g} {unit}: {fmt_reading(d)}")
+
+
+def cmd_log(dev, args):
+    Stop.install()
+    f, w = open_csv(args.output, ["time", "elapsed_s", "voltage_V", "current_A", "power_W",
+                                  "mode", "status"])
+    summ = {k: Summary() for k in ("voltage", "current", "power")}
+    counts, rows, energy = {}, 0, 0.0
+    tr = StatusTracker()
+    t0 = nextt = lastt = time.time()
+    end = t0 + args.duration if args.duration else None
+    try:
+        while not Stop.flag and (end is None or time.time() < end):
+            d = robust(dev, lambda: read_value(dev, tr))
+            now = time.time()
+            el = now - t0
+            energy += d["power"] * (now - lastt)
+            lastt = now
+            for k in summ:
+                summ[k].add(d[k])
+            counts[d["status"]] = counts.get(d["status"], 0) + 1
+            rows += 1
+            if w:
+                w.writerow([d["time"], f"{el:.3f}", d["voltage"], d["current"], d["power"],
+                            d["mode"], d["status"]])
+                f.flush()
+            if args.json:
+                print(json.dumps({**d, "elapsed_s": round(el, 3)}), flush=True)
+            elif not args.quiet:
+                print(f"{d['time']}  {el:8.2f}  {fmt_reading(d)}", flush=True)
+            if args.limit and rows >= args.limit:
+                break
+            nextt += args.interval
+            time.sleep(max(0.0, nextt - time.time()))
+    finally:
+        if f:
+            f.close()
+    res = {k: v.result() for k, v in summ.items()}
+    res.update({"rows": rows, "status_counts": counts, "energy_J": round(energy, 4),
+                "duration_s": round(time.time() - t0, 3), "file": args.output})
+    if args.json:
+        print(json.dumps({"summary": res}))
+    else:
+        print(f"\n{rows} readings in {res['duration_s']:.1f} s"
+              + (f" -> {args.output}" if args.output else ""), file=sys.stderr)
+        for k, u in (("voltage", "V"), ("current", "A"), ("power", "W")):
+            r = res[k]
+            if r["count"]:
+                print(f"{k:<8} min {eng(r['min'], u)}  max {eng(r['max'], u)}  "
+                      f"mean {eng(r['mean'], u)}", file=sys.stderr)
+        print(f"status {counts}  energy {res['energy_J']:.3f} J", file=sys.stderr)
+
+
+def cmd_sniff(dev, args):
+    """Listen only: print every frame the supply sends."""
+    Stop.install()
+    t0 = time.time()
+    n = 0
+    for t, payload in dev.frames(args.duration or float("inf")):
+        n += 1
+        d = {"time": now_iso(), "elapsed_s": round(t - t0, 3), "frame": f"<{payload}>"}
+        emit(args, d, f"{d['elapsed_s']:8.3f}  {d['frame']}")
+    if args.json:
+        print(json.dumps({"summary": {"frames": n, "duration_s": round(time.time() - t0, 3)}}))
+    else:
+        print(f"{n} frames", file=sys.stderr)
+
+
+def cmd_raw(dev, args):
+    out = []
+    for frame in args.frames:
+        func = frame[2:3]
+        if func not in READ_ONLY and not args.yes:
+            raise ToolError(f"{frame} is not a read-only frame; sending it needs --yes "
+                            "(undocumented letter codes have changed the output and the "
+                            "OVP/OCP state on this supply)")
+        dev.send(frame)
+        replies = [f"<{p}>" for _, p in dev.frames(args.wait)]
+        out.append({"frame": frame, "replies": replies})
+        if not args.json:
+            print(f"{frame} -> {' '.join(replies) or '(no reply)'}")
+    if args.json:
+        print(json.dumps(out))
+
+
+# ---------------------------------------------------------------- agent interface
+# Required for every ai-ee-lab tool (docs/CONVENTIONS.md): examples on every subcommand,
+# a 'guide' for agents and a machine-readable 'commands' listing. Keep them up to date
+# whenever you add or change a command.
+
+EXAMPLES = {
+    "guide": ["kq guide"],
+    "commands": ["kq commands", "kq -j commands"],
+    "skill": ["kq skill"],
+    "find": ["kq find", "kq -j find"],
+    "info": ["kq info", "kq -j info"],
+    "read": ["kq read", "kq -j read"],
+    "set": ["kq set -V 5", "kq set -V 12 -I 1.5", "kq set -I 100mA --yes",
+            "kq -j set -V 3.3 -I 0.2"],
+    "output": ["kq output on --yes", "kq output off", "kq -j output off"],
+    "panel": ["kq panel lock", "kq panel unlock"],
+    "lock-buttons": ["kq lock-buttons --yes"],
+    "ovp": ["kq ovp 5 --yes", "kq -j ovp 12.5 --yes"],
+    "ocp": ["kq ocp 1.5 --yes", "kq -j ocp 200mA --yes"],
+    "log": ["kq log -d 10m -i 1 -o out.csv", "kq -j log -d 30s -q", "kq log -n 20 -i 0.5"],
+    "sniff": ["kq sniff -d 60s", "kq -j sniff -d 30s"],
+    "raw": ["kq raw '<02000000000>' '<04000000000>'", "kq raw '<06000000000>' -w 1",
+            "kq raw '<09100000000>' --yes"],
+}
+
+AGENT_GUIDE = """\
+# kq - agent guide
+
+Bench supply (KUAIQU / Nice-Power, Borui control board BR300-CKXS, firmware U4.0) through a
+USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exit code 1.
+
+## First steps
+  kq -j find           # [] = no USB-UART adapter plugged in -> ask the user
+  kq -j info           # {"port", "firmware": "U4.0", "baud": 9600}; error = wiring/power
+  kq -j read           # one reading with status
+
+## JSON fields (read, log)
+  voltage V, current A, power W: measured at the output (not setpoints; setpoints cannot be read)
+  mode: "cv" | "cc" (flag sent by the supply; also "cc" whenever the output is off)
+  status (inferred from readings, the supply has no status query):
+    on   output on, constant voltage
+    cc   output on, current-limited
+    off  output off (voltage 0 or still decaying: the output caps discharge over ~15 s)
+    trip OVP/OCP tripped: flag cc, no current, voltage held at the last on-voltage
+  log summary: voltage/current/power {min,max,mean,stdev,...}, status_counts, energy_J
+
+## Workflows
+  "what is the PSU doing?"           kq -j read
+  "set 5 V, 0.5 A limit"             kq -j set -V 5 -I 0.5   (needs --yes if the output is on)
+  "turn the output on/off"           kq -j output on --yes / kq -j output off
+  "log the load for 10 min"          kq log -d 10m -i 1 -o f.csv -q
+  "did the protection trip?"         kq -j read -> status "trip"; ask the user to clear it
+  "turn on OVP at 5 V"               kq -j ovp 5 --yes   (also: kq -j ocp 1.5 --yes)
+  "keep users off the buttons"       kq -j panel lock (knobs+buttons) ... kq -j panel unlock
+  "debug traffic"                    kq -j sniff -d 30s (listen only), kq raw '<02000000000>' -v
+
+## Gotchas
+  - set wraps the change in remote mode and returns to local; --keep-remote leaves it locked.
+  - No serial command clears a trip, switches OVP/OCP off or reads their state (searched: every
+    printable function character, each data digit 1-9 in each position, in the normal and the
+    tripped state). The user clears a trip on the panel: OUTPUT pressed while the output is
+    off (if the output is live, the first press switches it off, the second clears). Clearing
+    switches the protection that tripped off. One OVP trip reset the voltage setpoint to 0,
+    one made with ovp/R kept it: check before 'output on'.
+  - status "trip" does not say whether OVP or OCP tripped: the serial readings are identical
+    (<12...> held, <C4000000000>). Only the panel tells (---- OCP ---- / ---- OUP ----).
+  - 'output on' during a trip lights the OUTPUT button but the output stays at 0 V.
+  - ovp/ocp switch the protection on with a threshold (OVP verified: 5 V threshold tripped at
+    6 V). Panel-set thresholds are the voltage/current setpoints.
+  - output off detects an output stage left forced on by the factory codes (CV flag after 08)
+    and ends it with 07+08; JSON field forced_stage_ended.
+  - Data = 6 value digits + 3 address digits. The supply answers address 000 and 001 only;
+    other addresses are ignored silently. The first character after '<' is ignored.
+  - Send only valid ASCII frames: binary data (e.g. Modbus RTU) or other baud rates lock up
+    the supply's UART until a power cycle.
+  - Replies can arrive up to ~3 s late while someone uses the panel; kq matches replies by
+    function code. 07/08 answer <17OK...>/<18OK...>; 5, Q and R get no reply.
+  - Wiring: adapter at 3.3 V logic. A 5 V adapter or a ground loop through the UART GND has
+    shifted the real output (multimeter 4.34 V while the supply reported 3.90 V). If readings
+    and a multimeter disagree, suspect the wiring first.
+
+## Safety (do not skip)
+  - output on, set while the output is on, raw non-read frames and lock-buttons need --yes;
+    only use them when the user asked for that action.
+  - lock-buttons blocks OUTPUT/OVP/OCP buttons until a power cycle (no unlock command known).
+  - ovp/ocp need --yes: a threshold below the present output trips at once (ovp 0 = instant
+    trip), and an OVP trip can reset the voltage setpoint to 0.
+  - Never send other undocumented codes with raw. Measured with a DMM on this unit:
+    ':' drives the output to 29.94 V and ';' to ~0.47 V, also during a trip (likely the
+    calibration points); I drives it to 1.53 V; L sets a level that depends on the value
+    (2.5-6.7 V, not mV); M is a factory test: M1xxxxx trips OCP, M0001xx answers PASS, other
+    values switch the output stage on while the panel shows OFF. A forced stage survives a
+    trip clear and a plain 08. G starts an endless display test (supply deaf until power
+    cycle). A B C H I ; did not change the calibration in a 1/3.9/10/20 V check.
+"""
+
+
+# Claude Code skill (install.sh generates it with 'kq skill').
+SKILL_DESCRIPTION = (
+    "Controls and monitors a KUAIQU / Nice-Power bench power supply (Borui control board, "
+    "e.g. BR300-CKXS) over its UART header with the `kq` CLI: read output voltage, current, "
+    "power, CV/CC mode and output status (on, off, OVP/OCP trip), set voltage and current "
+    "limit, switch the output on/off, switch OVP/OCP on with a threshold, lock the front panel, log to "
+    "CSV, sniff serial frames. "
+    "Use when the user asks to set, read, monitor or log the power supply, PSU, bench supply "
+    "or lab supply, its voltage, current or current limit, output on/off, OVP/OCP, or "
+    "mentions kq, KUAIQU, Nice-Power or BR300."
+)
+
+
+def skill_markdown(prog=TOOL):
+    return f"""---
+name: {prog}
+description: {json.dumps(SKILL_DESCRIPTION)}
+---
+
+# {prog}
+
+`{prog}` is installed on PATH. It drives a KUAIQU / Nice-Power bench power supply through a
+USB-UART adapter on the supply's TTL header.
+
+1. **Before the first use in a session, run `{prog} guide`** and follow it (workflows, JSON
+   fields, gotchas, safety).
+2. Always pass `-j` and parse the JSON. Exit code 1 prints `{{"error": "..."}}`; read it.
+3. `{prog} -j find` returning `[]` means the device is not connected: ask the user.
+4. Exact options: `{prog} -j commands`, or `{prog} <command> -h` (with examples).
+
+Most common:
+```
+{prog} -j read
+{prog} -j set -V 5 -I 0.5
+{prog} -j output off
+{prog} -j log -d 10m -i 1 -q -o f.csv
+```
+
+Safety: `output on`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and non-read
+`raw` frames need `--yes`; use them only when the user asked for that action. Never send undocumented
+letter codes: some change the real output voltage or the OVP/OCP state.
+README: {os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")}
+"""
+
+
+def cmd_skill(args, parser):
+    md = skill_markdown(parser.prog)
+    if args.json:
+        print(json.dumps({"skill": md}))
+    else:
+        print(md, end="")
+
+
+def describe_parser(p):
+    """argparse -> JSON-able description of every command and option (for agents)."""
+    def actions(parser):
+        out = []
+        for a in parser._actions:
+            if isinstance(a, (argparse._HelpAction, argparse._SubParsersAction)):
+                continue
+            out.append({k: v for k, v in {
+                "flags": a.option_strings or None,
+                "name": a.dest if not a.option_strings else None,
+                "help": a.help,
+                "choices": list(a.choices) if a.choices else None,
+                "default": a.default if a.default not in (None, False, argparse.SUPPRESS) else None,
+                "required": True if a.required else None,
+                "takes_value": a.nargs != 0 if a.option_strings else None,
+                "nargs": a.nargs if a.nargs not in (None, 0) else None,
+            }.items() if v is not None})
+        return out
+    sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+    return {"tool": p.prog, "summary": p.description, "global_options": actions(p),
+            "commands": [{"command": n, "help": s.description, "options": actions(s),
+                          "examples": EXAMPLES.get(n, [])} for n, s in sub.choices.items()],
+            "json_flag": "-j", "guide": f"{p.prog} guide"}
+
+
+def cmd_guide(args, parser):
+    if args.json:
+        print(json.dumps({"guide": AGENT_GUIDE}))
+    else:
+        print(AGENT_GUIDE, end="")
+
+
+def cmd_commands(args, parser):
+    d = describe_parser(parser)
+    if args.json:
+        print(json.dumps(d))
+        return
+    for c in d["commands"]:
+        print(f"{c['command']:<10} {c['help']}")
+        for e in c["examples"][:2]:
+            print(f"{'':<10}   $ {e}")
+
+
+# ---------------------------------------------------------------- CLI
+
+def build_parser():
+    doc = __doc__.split("\n\n")
+    p = argparse.ArgumentParser(prog=TOOL, description=doc[0], epilog="\n\n".join(doc[2:]),
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-j", "--json", action="store_true", help="JSON output (one object per line)")
+    p.add_argument("-p", "--port", help=f"serial port (default: auto-detect; env {ENV_PORT})")
+    p.add_argument("-v", "--verbose", action="store_true", help="print device traffic to stderr")
+    p.add_argument("--timeout", type=float, default=3.0, help="reply timeout in seconds")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    def sp(name, help_):
+        ex = EXAMPLES.get(name)
+        epilog = ("examples:\n" + "\n".join(f"  {e}" for e in ex)) if ex else None
+        return sub.add_parser(name, help=help_, description=help_, epilog=epilog,
+                              formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    sp("guide", "how to use kq as an AI agent: workflows, JSON fields, gotchas, safety")
+    sp("commands", "every command, option and example (use -j for machine-readable JSON)")
+    sp("skill", "print the Claude Code SKILL.md for kq (install.sh installs it)")
+    sp("find", "list USB-UART adapters that may have a supply attached (does not open them)")
+    sp("info", "firmware version and port")
+    sp("read", "measured voltage, current, power, CV/CC mode and inferred output status")
+    s = sp("set", "set voltage and/or current limit (wrapped in remote mode, back to local)")
+    s.add_argument("-V", "--voltage", type=si, help="voltage setpoint, e.g. 5, 3.3, 500mV")
+    s.add_argument("-I", "--current", type=si, help="current limit, e.g. 1.5, 100mA")
+    s.add_argument("--keep-remote", action="store_true", help="leave the panel locked afterwards")
+    s.add_argument("--yes", action="store_true", help="allow changing a live output")
+    s = sp("output", "switch the output on or off")
+    s.add_argument("state", choices=["on", "off"])
+    s.add_argument("--yes", action="store_true", help="required for 'on'")
+    s = sp("panel", "lock (remote mode: knobs and buttons ignored) or unlock the front panel")
+    s.add_argument("state", choices=["lock", "unlock"])
+    s = sp("lock-buttons", "lock the OUTPUT/OVP/OCP buttons until power cycle (knobs keep working)")
+    s.add_argument("--yes", action="store_true", help="required")
+    for name, unit, ex in (("ovp", "V", "5, 12.5"), ("ocp", "A", "1.5, 200mA")):
+        s = sp(name, f"switch {name.upper()} on with a threshold in {unit} (no off command: use the panel)")
+        s.add_argument("threshold", type=si, help=f"trip threshold in {unit}, e.g. {ex}")
+        s.add_argument("--yes", action="store_true", help="required")
+    s = sp("log", "log readings over time (CSV and/or stdout, summary at the end)")
+    s.add_argument("-d", "--duration", type=duration, help="e.g. 30s, 10m, 2h (default: until Ctrl+C)")
+    s.add_argument("-i", "--interval", type=duration, default=1.0, help="seconds between readings")
+    s.add_argument("-o", "--output", help="CSV file (appends)")
+    s.add_argument("-n", "--limit", type=int, help="stop after N readings")
+    s.add_argument("-q", "--quiet", action="store_true", help="no per-reading output")
+    s = sp("sniff", "listen without sending and print every frame the supply sends")
+    s.add_argument("-d", "--duration", type=duration, help="default: until Ctrl+C")
+    s = sp("raw", "send raw frames '<' + 11 chars + '>' and print all replies")
+    s.add_argument("frames", nargs="+")
+    s.add_argument("-w", "--wait", type=duration, default=1.0, help="seconds to collect replies per frame")
+    s.add_argument("--yes", action="store_true", help="required for anything but read frames (2, 4, 6)")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd in ("guide", "commands", "skill"):
+        {"guide": cmd_guide, "commands": cmd_commands, "skill": cmd_skill}[args.cmd](args, parser)
+        return 0
+    if args.cmd == "find":
+        cmd_find(args)
+        return 0
+    dev = None
+    try:
+        dev = Device(args.port, timeout=args.timeout, verbose=args.verbose,
+                     identify=args.cmd != "sniff")
+        {"info": cmd_info, "read": cmd_read, "set": cmd_set, "output": cmd_output,
+         "panel": cmd_panel, "lock-buttons": cmd_lock_buttons, "ovp": cmd_protect,
+         "ocp": cmd_protect, "log": cmd_log,
+         "sniff": cmd_sniff, "raw": cmd_raw}[args.cmd](dev, args)
+        return 0
+    except (ToolError, serial.SerialException, OSError) as e:
+        msg = str(e) if isinstance(e, ToolError) else f"device link lost: {e}"
+        if args.json:
+            print(json.dumps({"error": msg}))
+        else:
+            print(f"{TOOL}: {msg}", file=sys.stderr)
+        return 1
+    finally:
+        if dev:
+            dev.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

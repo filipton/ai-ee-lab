@@ -13,6 +13,7 @@ when you say "measure the 3.3 V rail" or "log the battery for an hour".
 | Tool | Instrument | What it does |
 |---|---|---|
 | [`zt`](tools/zt/README.md) | ZOYI ZT-703S scopemeter (OpenOSC firmware) | Multimeter readings and logging, scope measurements, waveform capture/recording, settings, screenshots, FFT, generator, raw SCPI |
+| [`kq`](tools/kq/README.md) | KUAIQU / Nice-Power bench supply (Borui BR300-CKXS board) via UART | Read V/I/P and output status, set voltage and current limit, output on/off, panel lock, logging, frame sniffing |
 
 `./install.sh --list` shows what is installed.
 
@@ -73,5 +74,6 @@ ai-ee-lab/
 ├── templates/
 │   └── python-serial-tool/    template: serial instrument CLI (SCPI / ASCII)
 └── tools/
-    └── zt/                    ZOYI ZT-703S (OpenOSC)
+    ├── zt/                    ZOYI ZT-703S (OpenOSC)
+    └── kq/                    KUAIQU / Nice-Power bench supply
 ```
