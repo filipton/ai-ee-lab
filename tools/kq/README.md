@@ -22,7 +22,7 @@ cd ~/projects/ai-ee-lab && ./install.sh kq
 kq find                          # is a USB-UART adapter visible?
 kq info                          # firmware, port
 kq read                          # voltage, current, power, mode, status
-kq set -V 5 -I 0.5 --yes         # setpoints; this switches the output on (see below)
+kq set -V 5 -I 0.5 --yes         # setpoints; the output stays as it was
 kq output on --yes               # output on
 kq output off
 kq log -d 10m -i 1 -o out.csv    # log for 10 minutes
@@ -74,23 +74,43 @@ output is off and the setpoints are the stored ones (4.3 V instead of the 1 V se
 serial `set` values are not kept. The OCP trip made with `M100000000` read as status `off`
 (voltage decaying to 0), not `trip`; `output on` gave 0 V until the cycle.
 
-### Set frames drive the output
+### OUTPUT flag and power stage
 
-Measured 2026-12-06 with the ZT-703S logging the output every 0.2 s while frames were sent, the
-output off and 1 V / 50 mA set:
+Measured 2026-12-06 with the ZT-703S logging the output every 0.2 s while frames were sent
+(scripts: every printable function character with data `002000000`, then sequences), the
+output off and 1 V / 50 mA stored. The panel showed OUTPUT off while a set frame had the output
+live.
 
-- `01` alone (no `09` around it) puts the setpoint on the output within ~0.6 s; `03` alone after
-  ~2 s. Also right after a power cycle, after one with 30 s off, and after `07`+`08`.
-- The output flag stays off: `08` alone changes nothing, `07` then `08` switches the stage off
-  (`kq output off`, `forced_stage_ended: true`).
+The firmware keeps the OUTPUT flag (the button light) apart from the power stage:
+
+| Frame | OUTPUT flag | Power stage |
+|---|---|---|
+| `07` | on | on, only if the flag was off |
+| `08` | off | off, only if the flag was on |
+| `H` | on | unchanged |
+| `01` set voltage | unchanged | on at once (stores the voltage) |
+| `03` set current | unchanged | on after ~2 s (stores the limit) |
+| `;` (any data) | unchanged | forced to ~0.47 V, also after `07` |
+
+- With the output off, `01` put the new voltage on the output within one meter reading, `03`
+  after ~2 s. `08` alone then changes nothing (flag already off); `H` + `08` switches the stage off
+  with no pulse, from the normal on state too.
+- `03` + `H` + `08` within ~0.15 s: the output never rose (the delayed enable is cancelled).
+  `01` + `H` + `08` (frames ~0.15 s apart): the output reached 1.3-1.9 V on its way to 2-3 V
+  before switching off; the voltage was stored. Frames written back to back are dropped by the
+  supply; ~30 ms after the previous reply works.
+- `09` with digits 0, 3-9 before `01`, `01` with address `001`, and first characters `1`, `C`,
+  `A` behave like plain `01`. No other function character (`!` to `~`, data `002000000`;
+  `: L G 5 Q R M` left out, see the factory code table) stores a voltage or drives the stage;
+  `A`, `B`, `C`, `I`, `9` answer OK with no measured effect.
 - The voltage reading follows the setpoint, not the terminals: after `01 000000` it read 0 V at
   once while the output decayed from 1 V.
-- `M000100` gave no reply and also switched the stage on (~2 s).
-- These measurements came after an `M100000000` frame had been sent; before it, `set` with the
-  output off was never measured (only its acks), so whether that frame caused it is not known.
+- Seen after an `M100000000` frame had been sent; before it, `set` with the output off was never
+  measured (only its acks), so whether that frame caused it is not known. A cycle with 30 s off
+  did not change it.
 
-`kq set` therefore needs `--yes`, and the output has to be switched off with `kq output off`
-afterwards when it should stay off.
+kq follows this: `output off` sends `H` + `08`; `set` with the output off ends with `H` + `08`,
+so a current-only set never reaches the output and a voltage set is on it for ~0.1 s (`--yes`).
 
 ### Output decay
 
@@ -121,7 +141,7 @@ first character is `1` (CV) or `C` (CC). Set commands answer `<1FOK0000000>`.
 | 5 lock buttons | `<05000000000>` | none | yes: OUTPUT button dead and OVP/OCP buttons can only switch off, until power cycle; knobs and serial (incl. Q/R) still work; panel LEDs stop following serial on/off. Data digits 1-9 in any position change nothing |
 | 6 firmware | `<06000000000>` | `<16U4.000000>` | yes; data digits ignored |
 | 7 output on | `<07000000000>` | `<17OK0000000>` | yes (multimeter); data digits ignored. During a trip it lights the OUTPUT button, the output stays at 0 V |
-| 8 output off | `<08000000000>` | `<18OK0000000>` | yes; data digits ignored. Does not end an output stage forced on by `M`, `;` or `:` (07 then 08 does) |
+| 8 output off | `<08000000000>` | `<18OK0000000>` | yes; data digits ignored. Acts only while the OUTPUT flag is on (see OUTPUT flag and power stage) |
 | 9 remote / local | `<09100000000>` / `<09200000000>` | `<19OK0000000>` | yes; other digits are also acknowledged with no visible effect |
 | Q OCP on | `<0Q005000000>` (5.000 A) | none | OCP light on; threshold meaning of the value not yet verified |
 | R OVP on | `<0R005000000>` (5.000 V) | none | yes: OVP light on, no trip at 3.9 V, trip when the output was set to 6 V; value 0 trips at once |
@@ -136,12 +156,13 @@ Factory and test codes found by probing (function character minus `'0'` gives 10
 | `I` | `<1IOK0000000>` | output slews to 1.53 V until the next set command; no effect during a trip |
 | `L` | none | level depends on the value, not in mV: `000000` 3.43 V, `001000` 5.95 V, `002000` 5.27 V, `000100`-`000001` 6.6-6.7 V, `010000`/`020000`/`100000` ~2.5-2.8 V, `200000` 4.27 V (no settling time measured); no effect during an OCP trip; earlier during an OVP trip it switched the output stage on (3.4-3.9 V) |
 | `M` | `<1MPASS00000>` for `000100` | factory test: `100000` trips OCP (panel `---- OCP ----`, beeps); `000000` and some other values switch the output stage on at the setpoint while the panel shows OFF, others switch it off again; no value clears a trip |
-| `H` | `<1HOK0000000>` | lights the OUTPUT button without switching the output |
+| `H` | `<1HOK0000000>` | OUTPUT flag on without switching the power stage; `H` + `08` switches off a stage driven with the flag off |
 | `A`, `B`, `C` | `<1xOK0000000>` | no visible effect |
 | `G` | none | endless display segment test (1.1.1.1, 2.2.2.2, ...); UART ignores all frames until a power cycle |
 
 A forced output stage (`M`, `;`, `:`) stays live through a trip clear and a plain `08` while
-the panel shows OFF; `kq output off` detects it (CV flag after `08`) and sends `07` + `08`.
+the panel shows OFF (OUTPUT flag off, see OUTPUT flag and power stage); `07` + `08` ends it,
+and so does `H` + `08` for a stage driven by a set frame (not yet tried on an `M` stage).
 After `I ; H A B C` (each with the data variants below) a 1 / 3.9 / 10 / 20 V check measured
 the same as before (10.027 V, 20.063 V), so none of them stored calibration in these tests.
 
@@ -207,8 +228,9 @@ Quirks:
 
 ## Safety
 
-- `output on`, `set`, `ovp`, `ocp`, `lock-buttons` and every non-read `raw` frame need `--yes`.
-  `set` needs it because a set frame drives the output stage also with the output off.
+- `output on`, `set -V`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and every
+  non-read `raw` frame need `--yes`. `set -V` needs it because the new voltage is on the output
+  for ~0.1 s even with the output off (OUTPUT flag and power stage).
 - `ovp`/`ocp` with a threshold below the present output or current trip at once; an OVP trip
   can set the voltage setpoint to 0.
 - `lock-buttons` cannot be undone over serial: power-cycle the supply.
@@ -229,12 +251,12 @@ program" when every scanned port is in use (2026-12-06).
 On the unit above with a CH340 adapter, no load except a multimeter and a 0.1 A short.
 
 With `kq`: `find`, `info`, `read`, `set -V -I --yes` (acks; output measured 2026-12-06, see
-Set frames drive the output), `panel lock/unlock`, `log` (CSV, JSON, Ctrl+C summary), `sniff`, `raw` (read frames,
+OUTPUT flag and power stage), `set -I` / `set -V --yes` with the output off (meter: no rise /
+no reading above 0.05 V; the voltage was stored), `output off` with `H` + `08`, `panel lock/unlock`, `log` (CSV, JSON, Ctrl+C summary), `sniff`, `raw` (read frames,
 `--yes` refusal), missing port error.
 
-Also with `kq`: `output on/off` (multimeter: 0 V when off), `output off` ending an output stage
-forced on with `M000000000` (`forced_stage_ended: true`, multimeter 3.91 V -> decaying) and not
-firing after a normal `output on` (`false`), `ovp 30 --yes` and `ocp 5 --yes` (camera: both
+Also with `kq`: `output on/off` (multimeter: 0 V when off), an output stage forced on with
+`M000000000` ended by `07` + `08` (multimeter 3.91 V -> decaying), `ovp 30 --yes` and `ocp 5 --yes` (camera: both
 lights on), `trip` status during OVP trips (raw `R` frames), the `R`/`Q` behavior listed above.
 
 The probing above ran from scratch scripts with the same frames: every frame followed by a
