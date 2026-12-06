@@ -29,6 +29,7 @@ file, run `lab install` again.
 | `lab update NAME [--source S] [--channel stable\|prerelease] [--file F] [--fetch] [--force] [--yes]` | Firmware of NAME and of what it is reached through; without `--yes` a version check, `--fetch` downloads or builds the file (docs/lab.md, Updates) |
 | `lab backup [NAME] [--label L] [--image]` | Settings and calibration of NAME (or of every component that can) through its tool, into `~/.local/share/ai-ee-lab/backups/<bench>/<name>/`; `--image` reads the whole flash of an STM32 DFU device (it restarts) |
 | `lab restore NAME [--file F] [--image] [--list] [--yes]` | What differs from the newest backup (or F); `--yes` writes it back; `--image --yes` writes the newest flash image back over DFU |
+| `lab measure [QUANTITY [POINT]] [--using NAME] [--freq F] [--all]` | Measures with the instrument wired to POINT (`psu.out`), else the component reading its own port; without arguments lists what can be measured where (docs/lab.md, Measuring by role) |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
 
@@ -249,6 +250,13 @@ web build byte for byte.
 `backup` and `restore`, 2026-12-06: `lab backup` for meter, tinysa and nanovna; `restore` dry
 runs for each; `lab restore meter --yes` after changing two values; `restore psu` refused (no
 restore action).
+
+`measure`, 2026-12-06, meter.dmm wired to psu.out for the session: the list (13 entries);
+`voltage psu.out` read by the meter (0.058 V, output off), `--all` adds the supply's 0.0 V;
+`current psu.out` takes the supply's readback and names the meter as `--using` only; `resistance`
+without `--using` refused with the reason; `level tinysa --freq 100M` (-93 dBm), `impedance
+--freq 14.2M` (open port1), `swr` without `--freq` refused; an unknown quantity and a point no
+instrument reads refused.
 
 `check` and `wire`, 2026-12-06, bridge1 and the meter on USB: `benches/filip.toml` gives no
 issues; with `wire add meter.ch1 psu.out`, `isolation-bypassed` for bridge1 (path through the

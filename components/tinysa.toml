@@ -40,3 +40,10 @@ git = "https://github.com/erikkaashoek/tinySA"
 ref = "main"
 build = ["make -j$(nproc)"]
 artifact = "build/tinySA.bin"
+
+# lab measure level POINT --freq F: the level at one frequency.
+[measure.level]
+port = "rf"
+run = "scan {freq}"
+value = "level"
+unit = "dBm"

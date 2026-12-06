@@ -159,6 +159,7 @@ asset = "OpenOSC-Firmware-{model}-v[0-9.]+\\.OSC"
 | `lab update NAME [--source S] [--channel stable\|prerelease] [--file F] [--fetch] [--force] [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has). Without `--yes` it compares the installed version with the newest release |
 | `lab backup [NAME] [--image]` / `lab restore NAME [--image] [--yes]` | Settings and calibration through the tool, or the whole flash of an STM32 DFU device |
 | `lab wire add A B` / `rm` / `list` / `clear` | Temporary wires for this session |
+| `lab measure [QUANTITY [POINT]] [--using NAME] [--freq F] [--all]` | Measures with whichever instrument can, at a point of the wiring (below) |
 | `lab install` | Builds tools that need it, links them, adds a command per component (below), writes a bench skill (components, wiring, what is connected, which commands to use) |
 
 `lab status` is the first thing an agent runs. Example:
@@ -295,6 +296,17 @@ on their own. What a tool cannot write back (NanoVNA calibration arrays: its she
 for it) is in the flash image of an `stm32-dfu` device: `lab backup NAME --image` reads one,
 `lab restore NAME --image --yes` writes it back (firmware, settings and calibration as they were),
 after reading the current flash into another image.
+
+## Measuring by role
+
+A type lists what it measures: `[measure.voltage] port = "dmm", run = "dmm -f vdc", value = "value",
+unit = "V"` (`value` is a JSON path such as `summary.swr_min`, or a list of them; `{freq}` in `run`
+takes `--freq`). `lab measure voltage psu.out` finds the components whose measuring port is
+`psu.out` or is wired to it, and reads the first: an instrument wired to the point before a
+component reading its own port (the meter on `psu.out` before the supply's readback). Scripts and
+agents name what they want measured and where, not which device. A measurement that depends on
+how leads are placed (meter current in series, resistance on an unpowered point) has
+`explicit = "why"` and runs only with `--using NAME`.
 
 ## Per-component commands
 

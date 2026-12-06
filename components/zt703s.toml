@@ -46,3 +46,45 @@ command = "update {file}"   # zt update: MMEM:UPL:DATA, then SYST:REC:INST (Reco
 # GitHub releases API, or a mirror with the same API (Gitea/Forgejo: api = "https://host/api/v1").
 repo = "bve/OpenOSC"
 asset = "OpenOSC-Firmware-{model}-v[0-9.]+\\.OSC"   # regex; {model} is the model from zt info
+
+# lab measure QUANTITY [POINT]: the tool command and JSON field per quantity, on the port that reads it.
+# explicit: measured only when the component is named (--using), because it depends on how the
+# leads are placed, which lab cannot see.
+[measure.voltage]
+port = "dmm"
+run = "dmm -f vdc"
+value = "value"
+unit = "V"
+
+[measure.voltage_ac]
+port = "dmm"
+run = "dmm -f vac"
+value = "value"
+unit = "V"
+
+[measure.current]
+port = "dmm"
+explicit = "the leads must be in the current jacks and in series with the load: ask the user"
+run = "dmm -f adc"
+value = "value"
+unit = "A"
+
+[measure.resistance]
+port = "dmm"
+explicit = "the point must be unpowered: ask the user"
+run = "dmm -f res"
+value = "value"
+unit = "ohm"
+
+[measure.capacitance]
+port = "dmm"
+explicit = "the capacitor must be discharged and unpowered: ask the user"
+run = "dmm -f cap"
+value = "value"
+unit = "F"
+
+[measure.frequency]
+port = "ch1"
+run = "counter -c 1"
+value = "ch1_hz"
+unit = "Hz"

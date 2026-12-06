@@ -48,3 +48,22 @@ ref = "master"
 build = ["make -j$(nproc)"]   # TARGET=F072 (NanoVNA-H) is the default
 artifact = "build/H.bin"
 version = { file = "main.c", pattern = '#define VERSION "([0-9.]+)"' }   # main.c overrides the Makefile's git describe
+
+# lab measure swr|impedance|s21 POINT --freq F: one-frequency scan (S11 on port1, S21 port1 -> port2).
+[measure.swr]
+port = "port1"
+run = "scan {freq}"
+value = "summary.swr_min"
+unit = ""
+
+[measure.impedance]
+port = "port1"
+run = "scan {freq}"
+value = ["summary.r_ohm", "summary.x_ohm"]
+unit = "ohm"
+
+[measure.s21]
+port = "port2"
+run = "scan {freq}"
+value = "summary.s21_max_db"
+unit = "dB"

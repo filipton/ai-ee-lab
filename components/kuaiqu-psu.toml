@@ -26,3 +26,22 @@ ground = "out"
 kind = "uart-ttl"
 dir = "both"
 ground = "out"          # the header GND is the output minus
+
+# lab measure: the supply's own readback of its output.
+[measure.voltage]
+port = "out"
+run = "read"
+value = "voltage"
+unit = "V"
+
+[measure.current]
+port = "out"
+run = "read"
+value = "current"
+unit = "A"
+
+[measure.power]
+port = "out"
+run = "read"
+value = "power"
+unit = "W"

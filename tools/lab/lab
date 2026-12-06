@@ -1773,6 +1773,97 @@ def restore_image(bench, args, images):
     return 0
 
 
+def dig(obj, path):
+    """obj['summary']['swr_min'] for 'summary.swr_min'; None where a key is missing."""
+    for k in path.split("."):
+        obj = obj.get(k) if isinstance(obj, dict) else None
+    return obj
+
+
+def measure_candidates(bench, quantity, point=None, only=None):
+    """Components whose type measures quantity ([measure.QUANTITY] port, run, value, unit), with
+    the ports they read: their own port and what it is wired to. point ('psu.out' or 'psu') keeps
+    those that read it; instruments wired to the point come before a component reading its own port."""
+    out = []
+    for n in bench.components:
+        spec = bench.type(n).get("measure", {}).get(quantity)
+        if not spec or (only and n != only) or (spec.get("explicit") and not only):
+            continue
+        own = f"{n}.{spec['port']}"
+        at = bench.wired_to(own)
+        if point and not any(p == point or split_port(p)[0] == point for p in [own] + at):
+            continue
+        reads_itself = bool(point) and (own == point or n == point)
+        out.append({"component": n, "port": own, "at": at, "spec": spec, "own": reads_itself})
+    return sorted(out, key=lambda c: c["own"])
+
+
+def explicit_only(bench, quantity):
+    """Components that measure quantity only when named (--using): {name: why}."""
+    return {n: spec["explicit"] for n in bench.components
+            if (spec := bench.type(n).get("measure", {}).get(quantity)) and spec.get("explicit")}
+
+
+def show_value(v, unit):
+    text = ", ".join(f"{k} {x}" for k, x in v.items()) if isinstance(v, dict) else str(v)
+    return f"{text} {unit or ''}".strip()
+
+
+def take_reading(bench, c, devices, freq=None):
+    """Runs one candidate's measurement: {component, port, at, value, unit} or {..., error/skipped}."""
+    spec = c["spec"]
+    r = {"component": c["component"], "port": c["port"], "at": c["at"], "unit": spec.get("unit")}
+    if "{freq}" in spec["run"] and freq is None:
+        return {**r, "error": f"{c['component']} measures at one frequency: give --freq"}
+    d = resolve(bench, c["component"], devices, probe=False)
+    if d["state"] != "connected":
+        return {**r, "skipped": d["state"]}
+    out = run_tool(bench, c["component"], d, ["-j"] + shlex.split(spec["run"].format(freq=freq)), timeout=60)
+    if "error" in out:
+        return {**r, "error": out["error"]}
+    fields = spec["value"]
+    value = {f.rsplit(".", 1)[-1]: dig(out, f) for f in fields} if isinstance(fields, list) else dig(out, fields)
+    return {**r, "value": value, "reply": out}
+
+
+def cmd_measure(bench, args):
+    if not args.quantity:
+        rows = [{"quantity": q, "component": n, "port": f"{n}.{spec['port']}", "at": bench.wired_to(f"{n}.{spec['port']}"),
+                 "unit": spec.get("unit"), "needs_freq": "{freq}" in spec["run"], "explicit": spec.get("explicit")}
+                for n in bench.components for q, spec in bench.type(n).get("measure", {}).items()]
+        emit(args, {"bench": bench.path, "measurements": rows}, "\n".join(
+            f"{r['quantity']:<12} {r['component']:<10} {r['port']:<14} "
+            + (f"wired to {', '.join(r['at'])}" if r["at"] else "not wired") + (", needs --freq" if r["needs_freq"] else "")
+            + (", only with --using" if r["explicit"] else "")
+            for r in rows) or "no component type on this bench has [measure] entries")
+        return 0
+    if args.point and split_port(args.point)[0] not in bench.components:
+        raise ToolError(f"no component {split_port(args.point)[0]!r} in {bench.path}")
+    cands = measure_candidates(bench, args.quantity, args.point, args.using)
+    named = {} if args.using else explicit_only(bench, args.quantity)
+    if not cands:
+        known = sorted({q for n in bench.components for q in bench.type(n).get("measure", {})})
+        raise ToolError(f"nothing on the bench measures {args.quantity}"
+                        + (f" at {args.point}" if args.point else "") + (f" with {args.using}" if args.using else "")
+                        + "".join(f"; {n} does with --using {n} ({why})" for n, why in named.items())
+                        + f" (lab measure lists what can: {', '.join(known) or 'nothing'})")
+    devices = usb_devices()
+    readings = [take_reading(bench, c, devices, args.freq) for c in (cands if args.all else cands[:1])]
+    good = [r for r in readings if "value" in r]
+    out = {"quantity": args.quantity, "point": args.point, "value": good[0]["value"] if good else None,
+           "unit": good[0]["unit"] if good else None, "readings": readings,
+           "also": [c["component"] for c in cands[1:]] if not args.all else []}
+    lines = [f"{r['component']} via {r['port']}" + (f", wired to {', '.join(r['at'])}" if r["at"] else "") + ": "
+             + (show_value(r["value"], r["unit"]) if "value" in r else r.get("error") or r.get("skipped"))
+             for r in readings]
+    if out["also"]:
+        lines.append(f"also measured by {', '.join(out['also'])} (--all reads every one)")
+    lines += [f"{n} measures it only with --using {n}: {why}" for n, why in named.items()]
+    out["explicit"] = named
+    emit(args, out, "\n".join(lines))
+    return 0 if good else 1
+
+
 def cmd_run(bench, args):
     if args.name not in bench.components:
         raise ToolError(f"no component {args.name!r} in {bench.path}")
@@ -1804,6 +1895,8 @@ EXAMPLES = {
                "lab update tinysa --source web", "lab update nanovna --source source --channel prerelease --fetch"],
     "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna --label before-cal",
                "lab -j backup nanovna --image"],
+    "measure": ["lab measure", "lab -j measure voltage psu.out", "lab measure voltage psu.out --all",
+                "lab measure current psu --using meter", "lab -j measure swr nanovna --freq 14.2M"],
     "restore": ["lab restore meter", "lab -j restore meter --yes", "lab restore meter --list",
                 "lab restore nanovna --file vna.json --yes", "lab restore nanovna --image --yes"],
     "run": ["lab run psu -j read", "lab run meter -j dmm -f vdc", "lab run psu -j info"],
@@ -1888,6 +1981,16 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   DFU devices also the whole flash (image), and after the update compares it with that backup
   (differs_from_backup: the tool's restore dry run).
 
+## measure
+  lab measure                         lists quantity, component, port and what that port is wired to
+  lab -j measure voltage psu.out      {quantity, point, value, unit, readings: [{component, port, at,
+                                      value, unit, reply}], also, explicit}
+  The point is a port or a component: an instrument whose port is wired to it reads it first,
+  then the component reading its own port (psu.out: meter.dmm, then the supply's readback).
+  --all reads every one, --using NAME only that one, --freq for RF (level, swr, impedance, s21).
+  Meter current, resistance and capacitance run only with --using meter: they depend on how the
+  leads are placed (series, unpowered), which lab cannot see; ask the user first.
+
 ## Backups
   lab backup [NAME] runs the tools' backup into ~/.local/share/ai-ee-lab/backups/<bench>/<name>/.
   lab restore NAME lists what differs from the newest backup (--file another, --list all);
@@ -1906,6 +2009,7 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   "is the supply's mains on?"        lab -j power psu status
   "is there newer firmware?"         lab -j update meter (also nanovna, psu for its bridge)
   "save the settings / calibration"  lab backup (all) or lab backup NAME
+  "what is the supply putting out?"  lab -j measure voltage psu.out
   "power-cycle the supply" / "the    lab -j power psu cycle --yes (only on request); check
    supply tripped"                   read.status afterwards, report it if the output is not off
   "read the supply / the meter"      lab run psu -j read / lab run meter -j dmm
@@ -1939,7 +2043,8 @@ SKILL_DESCRIPTION = (
     "through the relay or smart plug wired to it (lab power), firmware updates from GitHub releases, "
     "a mirror, a web folder or a build from source with patches (lab update) with a settings, "
     "calibration and flash image backup first, backup and restore "
-    "(lab backup, lab restore), and running an instrument's tool "
+    "(lab backup, lab restore), measuring a quantity with whichever instrument is wired to a point "
+    "(lab measure voltage psu.out), and running an instrument's tool "
     "against the right device. Use first when the user asks what is on the bench, what is connected, how "
     "something is wired, whether probing or plugging something in makes a ground loop, before using "
     "several instruments together, wants to switch the supply's mains or power-cycle it, update "
@@ -2074,6 +2179,14 @@ def build_parser():
                         "firmware, settings and calibration as they were; reads the current flash first")
     s.add_argument("--list", action="store_true", help="list this component's backups and flash images")
     s.add_argument("--yes", action="store_true", help="write the values or the image")
+    s = sp("measure", "measure a quantity with whichever instrument can, at a point of the wiring; "
+                      "without arguments lists what can be measured where")
+    s.add_argument("quantity", nargs="?", help="voltage, current, resistance, level, swr ... (lab measure lists them)")
+    s.add_argument("point", nargs="?", help="a port (psu.out) or a component (psu): instruments wired to it, "
+                                            "or the component reading its own port")
+    s.add_argument("--using", metavar="NAME", help="this component only")
+    s.add_argument("--freq", help="frequency for RF measurements, e.g. 14.2M")
+    s.add_argument("--all", action="store_true", help="read every instrument that can, not only the first")
     s = sp("run", "run a component's tool against its device: lab run psu -j read")
     s.add_argument("name")
     s.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the tool")
@@ -2106,7 +2219,7 @@ def main(argv=None):
         bench = Bench(load_env())
         return {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "check": cmd_check,
                 "wire": cmd_wire, "power": cmd_power, "install": cmd_install, "update": cmd_update,
-                "backup": cmd_backup, "restore": cmd_restore,
+                "backup": cmd_backup, "restore": cmd_restore, "measure": cmd_measure,
                 "run": cmd_run}[args.cmd](bench, args) or 0
     except (ToolError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError, OSError) as e:
         if args.json:
