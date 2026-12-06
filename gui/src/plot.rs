@@ -15,6 +15,8 @@ pub struct Axis {
     pub unit: String,
     /// Fixed range; None fits the data.
     pub range: Option<(f64, f64)>,
+    /// Logarithmic scale (positive values only).
+    pub log: bool,
 }
 
 #[derive(Clone)]
@@ -44,6 +46,25 @@ pub fn ticks(lo: f64, hi: f64, count: usize) -> Vec<f64> {
     while t <= hi + step * 1e-9 {
         out.push(if t.abs() < step * 1e-9 { 0.0 } else { t });
         t += step;
+    }
+    out
+}
+
+/// 1, 2, 5 x 10^n inside lo..hi (decades), for a log axis.
+pub fn log_ticks(lo: f64, hi: f64) -> Vec<f64> {
+    let mut out = vec![];
+    if !(lo > 0.0 && hi > lo) {
+        return out;
+    }
+    let mut d = 10f64.powf(lo.log10().floor());
+    while d <= hi {
+        for m in [1.0, 2.0, 5.0] {
+            let t = d * m;
+            if t >= lo * (1.0 - 1e-9) && t <= hi * (1.0 + 1e-9) {
+                out.push(t);
+            }
+        }
+        d *= 10.0;
     }
     out
 }
@@ -117,7 +138,10 @@ pub fn xy_plot(plot: XyPlot) -> impl IntoElement {
                 label("no data yet".into(), point(bounds.center().x - px(30.), bounds.center().y - px(7.)), style::FAINT, false, window, cx);
                 return;
             }
-            let (x0, x1) = plot.x.range.unwrap_or_else(|| data_range(&plot.traces, |p| p.0, 0.0));
+            let log_x = plot.x.log;
+            // a log axis is drawn as a linear one over log10(x)
+            let tx = move |x: f64| if log_x { x.log10() } else { x };
+            let (x0, x1) = plot.x.range.map(|(a, b)| (tx(a), tx(b))).unwrap_or_else(|| data_range(&plot.traces, |p| tx(p.0), 0.0));
             let (y0, y1) = plot.y.range.unwrap_or_else(|| data_range(&plot.traces, |p| p.1, 0.06));
             let ox = bounds.origin.x + px(LEFT);
             let oy = bounds.origin.y + px(TOP);
@@ -126,9 +150,14 @@ pub fn xy_plot(plot: XyPlot) -> impl IntoElement {
             let sx = move |x: f64| ox + w * (((x - x0) / (x1 - x0)) as f32);
             let sy = move |y: f64| oy + h * (1.0 - ((y - y0) / (y1 - y0)) as f32);
             window.paint_quad(fill(Bounds::new(point(ox, oy), size(w, h)), rgb(style::BG)));
-            for t in ticks(x0, x1, 8) {
-                stroke(&[point(sx(t), oy), point(sx(t), oy + h)], 1., style::BORDER, None, window);
-                label(tick_text(t, &plot.x.unit), point(sx(t) - px(18.), oy + h + px(6.)), style::MUTED, false, window, cx);
+            let xticks: Vec<(f64, f64)> = if log_x {
+                log_ticks(10f64.powf(x0), 10f64.powf(x1)).into_iter().map(|t| (t.log10(), t)).collect()
+            } else {
+                ticks(x0, x1, 8).into_iter().map(|t| (t, t)).collect()
+            };
+            for (at, t) in xticks {
+                stroke(&[point(sx(at), oy), point(sx(at), oy + h)], 1., style::BORDER, None, window);
+                label(tick_text(t, &plot.x.unit), point(sx(at) - px(18.), oy + h + px(6.)), style::MUTED, false, window, cx);
             }
             for t in ticks(y0, y1, 6) {
                 stroke(&[point(ox, sy(t)), point(ox + w, sy(t))], 1., style::BORDER, None, window);
@@ -138,9 +167,10 @@ pub fn xy_plot(plot: XyPlot) -> impl IntoElement {
             }
             window.paint_quad(outline(Bounds::new(point(ox, oy), size(w, h)), rgb(style::BORDER), BorderStyle::Solid));
             for (x, text) in &plot.markers {
-                if *x >= x0 && *x <= x1 {
-                    stroke(&[point(sx(*x), oy), point(sx(*x), oy + h)], 1., style::WARN, Some(&[px(4.), px(4.)]), window);
-                    label(text.clone(), point(sx(*x) + px(4.), oy + px(4.)), style::WARN, false, window, cx);
+                let x = tx(*x);
+                if x >= x0 && x <= x1 {
+                    stroke(&[point(sx(x), oy), point(sx(x), oy + h)], 1., style::WARN, Some(&[px(4.), px(4.)]), window);
+                    label(text.clone(), point(sx(x) + px(4.), oy + px(4.)), style::WARN, false, window, cx);
                 }
             }
             window.with_content_mask(Some(ContentMask { bounds: Bounds::new(point(ox, oy), size(w, h)) }), |window| {
@@ -148,6 +178,7 @@ pub fn xy_plot(plot: XyPlot) -> impl IntoElement {
                     let pts: Vec<_> = tr
                         .points
                         .iter()
+                        .map(|p| (tx(p.0), p.1))
                         .filter(|p| p.0.is_finite() && p.1.is_finite())
                         .map(|p| point(sx(p.0), sy(p.1)))
                         .collect();
@@ -208,7 +239,7 @@ pub fn smith(points: Vec<(f64, f64)>, color: u32) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{tick_text, ticks};
+    use super::{log_ticks, tick_text, ticks};
 
     #[test]
     fn ticks_are_round() {
@@ -218,5 +249,7 @@ mod tests {
         assert_eq!(tick_text(433.92e6, "Hz"), "433.92 MHz");
         assert_eq!(tick_text(0.0, "V"), "0 V");
         assert_eq!(super::trimmed(-0.2, "dB"), "-0.2 dB");
+        assert_eq!(log_ticks(100.0, 1000.0), vec![100.0, 200.0, 500.0, 1000.0]);
+        assert_eq!(log_ticks(150.0, 4000.0), vec![200.0, 500.0, 1000.0, 2000.0]);
     }
 }

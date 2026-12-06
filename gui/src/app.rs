@@ -30,6 +30,8 @@ pub struct LabApp {
     error: Option<String>,
     selected: Option<String>,
     panels: HashMap<String, Panel>,
+    /// Supply panels stream readings while the overview shows them.
+    overview_live: bool,
 }
 
 impl LabApp {
@@ -72,7 +74,7 @@ impl LabApp {
             }
         })
         .detach();
-        LabApp { bench: None, error: None, selected: None, panels: HashMap::new() }
+        LabApp { bench: None, error: None, selected: None, panels: HashMap::new(), overview_live: false }
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -92,23 +94,46 @@ impl LabApp {
         .detach();
     }
 
+    fn ensure_panel(&mut self, n: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bench) = &self.bench else { return };
+        if self.panels.contains_key(n) {
+            return;
+        }
+        if let Some(c) = bench.component(n).cloned() {
+            let panel = match c.kind() {
+                Kind::Supply => Panel::Supply(cx.new(|cx| SupplyPanel::new(n, window, cx))),
+                Kind::Meter => Panel::Meter(cx.new(|cx| MeterPanel::new(n, window, cx))),
+                Kind::Spectrum => Panel::Tinysa(cx.new(|cx| TinysaPanel::new(n, window, cx))),
+                Kind::Vna => Panel::Nanovna(cx.new(|cx| NanovnaPanel::new(n, window, cx))),
+                Kind::Switch | Kind::Adapter => Panel::Switch(cx.new(|_| SwitchPanel::new(c.clone(), bench, None))),
+            };
+            self.panels.insert(n.to_string(), panel);
+        }
+    }
+
+    /// Starts or stops the supplies' live readings shown on the overview cards. Other instruments
+    /// are not polled there: a meter reading would switch the meter's screen.
+    fn set_overview_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overview_live == on {
+            return;
+        }
+        self.overview_live = on;
+        let supplies: Vec<String> = self.bench.iter().flat_map(|b| b.components.iter()).filter(|c| c.kind() == Kind::Supply).map(|c| c.name.clone()).collect();
+        for n in supplies {
+            self.ensure_panel(&n, window, cx);
+            self.set_active(&n, on, cx);
+        }
+    }
+
     fn select(&mut self, name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(old) = self.selected.take() {
             self.set_active(&old, false, cx);
         }
+        self.set_overview_live(name.is_none(), window, cx);
+        if let Some(n) = &name {
+            self.ensure_panel(n, window, cx);
+        }
         if let (Some(n), Some(bench)) = (&name, &self.bench) {
-            if !self.panels.contains_key(n) {
-                if let Some(c) = bench.component(n).cloned() {
-                    let panel = match c.kind() {
-                        Kind::Supply => Panel::Supply(cx.new(|cx| SupplyPanel::new(n, window, cx))),
-                        Kind::Meter => Panel::Meter(cx.new(|cx| MeterPanel::new(n, cx))),
-                        Kind::Spectrum => Panel::Tinysa(cx.new(|cx| TinysaPanel::new(n, window, cx))),
-                        Kind::Vna => Panel::Nanovna(cx.new(|cx| NanovnaPanel::new(n, window, cx))),
-                        Kind::Switch | Kind::Adapter => Panel::Switch(cx.new(|_| SwitchPanel::new(c.clone(), bench, None))),
-                    };
-                    self.panels.insert(n.clone(), panel);
-                }
-            }
             // the supply panel switches its own mains, so its switch cards leave that out
             let except = bench.component(n).filter(|c| c.kind() == Kind::Supply).map(|c| c.name.clone());
             for (_, infra) in bench.attached(n) {
@@ -174,6 +199,17 @@ impl LabApp {
             }
         }
         div().w(px(250.)).flex_none().h_full().bg(rgb(style::SURFACE)).border_r_1().border_color(rgb(style::BORDER)).child(list)
+    }
+
+    /// The live or last value a panel has, for the instrument's overview card.
+    fn summary(&self, name: &str, cx: &App) -> Option<String> {
+        match self.panels.get(name)? {
+            Panel::Supply(p) => p.read(cx).summary(),
+            Panel::Meter(p) => p.read(cx).summary(),
+            Panel::Tinysa(p) => p.read(cx).summary(),
+            Panel::Nanovna(p) => p.read(cx).summary(),
+            Panel::Switch(_) => None,
+        }
     }
 
     fn card(&self, bench: &Bench, b: &diagram::Placed, wired: &[(String, String)], cx: &mut Context<Self>) -> Stateful<Div> {
@@ -262,6 +298,7 @@ impl LabApp {
             }
         }
         let facts = [st.model.clone(), st.firmware.clone()].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+        let live = self.summary(&b.name, cx);
         base.child(
             div()
                 .p(px(14.))
@@ -294,6 +331,15 @@ impl LabApp {
                         .when(usb, |d| {
                             d.child(div().px(px(5.)).rounded_sm().border_1().border_color(rgb(style::BORDER)).text_size(px(10.)).text_color(rgb(style::MUTED)).child("USB"))
                         }),
+                )
+                .child(
+                    div()
+                        .h(px(20.))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if live.is_some() { color } else { style::FAINT }))
+                        .overflow_hidden()
+                        .child(live.unwrap_or_else(|| "no reading yet".into())),
                 ),
         )
         .child(div().absolute().top(px(diagram::HEAD_H - 8.)).left(px(14.)).right(px(14.)).h(px(1.)).bg(rgb(style::BORDER)))
@@ -428,7 +474,10 @@ fn status_no_probe() -> Result<HashMap<String, crate::bench::Status>, String> {
 }
 
 impl Render for LabApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bench.is_some() && self.selected.is_none() {
+            self.set_overview_live(true, window, cx);
+        }
         let root = div().size_full().flex().flex_col().bg(rgb(style::BG)).text_color(rgb(style::TEXT));
         let Some(bench) = self.bench.clone() else {
             return root.items_center().justify_center().child(match &self.error {

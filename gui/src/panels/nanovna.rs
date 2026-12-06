@@ -1,6 +1,6 @@
 //! The vector network analyzer: S11 return loss and SWR, Smith chart, S21, and its own screen.
 
-use super::{button, pump, read_csv, scratch, status_line, tab_button, Screen};
+use super::{button, fact, pump, read_csv, scratch, status_line, tab_button, Screen};
 use crate::backend::{Event, Worker};
 use crate::plot::{smith, xy_plot, Axis, Trace, XyPlot};
 use crate::style::{self, card, caption, parse_si, si};
@@ -139,9 +139,14 @@ impl NanovnaPanel {
             .child(caption("calibrated range and age: lab calibration nanovna"))
     }
 
+    /// The last sweep, for the overview card.
+    pub fn summary(&self) -> Option<String> {
+        let s = self.summary.as_ref()?;
+        Some(format!("last sweep: best SWR {:.2} at {}", s["swr_min"].as_f64()?, si(s["s11_min_hz"].as_f64()?, "Hz", 6)))
+    }
+
     fn facts(&self) -> Div {
         let s = self.summary.clone().unwrap_or(Value::Null);
-        let fact = |label: &str, text: String| div().flex().justify_between().child(caption(label.to_string())).child(text);
         card()
             .p_4()
             .w(px(240.))
@@ -182,15 +187,15 @@ impl Render for NanovnaPanel {
                 .size_full()
                 .child(caption("S11 return loss"))
                 .child(div().flex_1().child(xy_plot(XyPlot {
-                    x: Axis { unit: "Hz".into(), range: None },
-                    y: Axis { unit: "dB".into(), range: None },
+                    x: Axis { unit: "Hz".into(), range: None, log: false },
+                    y: Axis { unit: "dB".into(), range: None, log: false },
                     traces: vec![Trace { name: "S11".into(), color: accent, points: self.series("s11_db") }],
                     markers: vec![],
                 })))
                 .child(caption("SWR (capped at 10)"))
                 .child(div().flex_1().child(xy_plot(XyPlot {
-                    x: Axis { unit: "Hz".into(), range: None },
-                    y: Axis { unit: "".into(), range: Some((1.0, 10.0)) },
+                    x: Axis { unit: "Hz".into(), range: None, log: false },
+                    y: Axis { unit: "".into(), range: Some((1.0, 10.0)), log: false },
                     traces: vec![Trace {
                         name: "SWR".into(),
                         color: 0xfacc15,
@@ -214,8 +219,8 @@ impl Render for NanovnaPanel {
             Tab::S21 => div()
                 .size_full()
                 .child(xy_plot(XyPlot {
-                    x: Axis { unit: "Hz".into(), range: None },
-                    y: Axis { unit: "dB".into(), range: None },
+                    x: Axis { unit: "Hz".into(), range: None, log: false },
+                    y: Axis { unit: "dB".into(), range: None, log: false },
                     traces: vec![Trace { name: "S21".into(), color: 0x22d3ee, points: self.series("s21_db") }],
                     markers: vec![],
                 }))

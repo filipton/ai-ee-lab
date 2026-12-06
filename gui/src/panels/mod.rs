@@ -72,6 +72,11 @@ pub fn readout(label: &str, value: String, color: u32) -> Div {
         .child(div().text_3xl().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(value))
 }
 
+/// A label and its value on one row.
+pub fn fact(label: &str, text: String) -> Div {
+    div().flex().justify_between().child(caption(label.to_string())).child(text)
+}
+
 /// The bar under a panel's header: what the panel is doing or what failed.
 pub fn status_line(busy: &Option<String>, error: &Option<String>) -> Div {
     let (text, color) = match (busy, error) {
@@ -145,7 +150,7 @@ impl Screen {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(img(f.clone()).max_w_full().max_h_full().object_fit(ObjectFit::Contain).rounded_md()),
+                        .child(img(f.clone()).size_full().object_fit(ObjectFit::Contain).rounded_md()),
                     None => div().text_color(rgb(style::MUTED)).child("press Refresh to read the screen"),
                 }),
             )

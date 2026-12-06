@@ -1,6 +1,6 @@
 //! The spectrum analyzer: sweeps with peaks and noise floor, and its own screen.
 
-use super::{button, pump, read_csv, scratch, status_line, tab_button, Screen};
+use super::{button, fact, pump, read_csv, scratch, status_line, tab_button, Screen};
 use crate::backend::{Event, Worker};
 use crate::plot::{xy_plot, Axis, Trace, XyPlot};
 use crate::style::{self, card, caption, parse_si, si};
@@ -52,6 +52,12 @@ impl TinysaPanel {
             self.repeat = false;
             self.screen.auto = false;
         }
+    }
+
+    /// The last sweep, for the overview card.
+    pub fn summary(&self) -> Option<String> {
+        let s = self.summary.as_ref()?;
+        Some(format!("last sweep: peak {:.1} dBm at {}", s["peak_level"].as_f64()?, si(s["peak_hz"].as_f64()?, "Hz", 6)))
     }
 
     fn scan(&mut self, cx: &mut Context<Self>) {
@@ -116,12 +122,11 @@ impl TinysaPanel {
             .unwrap_or_default();
         let accent = style::kind_color(crate::bench::Kind::Spectrum);
         let plot = XyPlot {
-            x: Axis { unit: "Hz".into(), range: None },
-            y: Axis { unit: "dBm".into(), range: Some((-110.0, 0.0)) },
+            x: Axis { unit: "Hz".into(), range: None, log: false },
+            y: Axis { unit: "dBm".into(), range: Some((-110.0, 0.0)), log: false },
             traces: vec![Trace { name: "level".into(), color: accent, points: self.trace.clone() }],
             markers: peaks.iter().take(3).map(|(f, l)| (*f, format!("{} {l:.1} dBm", si(*f, "Hz", 5)))).collect(),
         };
-        let fact = |label: &str, text: String| div().flex().justify_between().child(caption(label.to_string())).child(text);
         div()
             .flex()
             .flex_col()

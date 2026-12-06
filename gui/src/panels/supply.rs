@@ -26,6 +26,9 @@ pub struct SupplyPanel {
     busy: Option<String>,
     error: Option<String>,
     mains: Option<String>,
+    /// OVP/OCP thresholds set from this panel since the last power cycle, as (name, threshold
+    /// text): the supply does not report them.
+    protection: Vec<(&'static str, String)>,
 }
 
 impl SupplyPanel {
@@ -49,6 +52,7 @@ impl SupplyPanel {
             busy: None,
             error: None,
             mains: None,
+            protection: vec![],
         };
         p.refresh_mains(cx);
         p
@@ -56,6 +60,17 @@ impl SupplyPanel {
 
     pub fn activate(&mut self, on: bool) {
         self.worker.live(on.then_some(&["log", "-i", "0.5"][..]));
+    }
+
+    /// The live reading, for the overview card.
+    pub fn summary(&self) -> Option<String> {
+        let r = self.reading.as_ref()?;
+        Some(format!(
+            "{}  {}  output {}",
+            si(r["voltage"].as_f64()?, "V", 4),
+            si(r["current"].as_f64()?, "A", 4),
+            r["status"].as_str().unwrap_or("-")
+        ))
     }
 
     fn on_event(&mut self, ev: Event, _cx: &mut Context<Self>) {
@@ -66,6 +81,18 @@ impl SupplyPanel {
                 self.trend.retain(|p| p.0 > t - TREND_S);
                 self.reading = Some(v);
                 self.error = None;
+            }
+            Event::Done { tag: tag @ ("ovp" | "ocp"), result } => {
+                self.busy = None;
+                match result {
+                    Ok(v) => {
+                        let text = format!("{} {}", v["threshold"], if tag == "ovp" { "V" } else { "A" });
+                        self.protection.retain(|p| p.0 != tag);
+                        self.protection.push((tag, text));
+                        self.error = None;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
             }
             Event::Done { result, .. } => {
                 self.busy = None;
@@ -105,8 +132,11 @@ impl SupplyPanel {
             let r = task.await;
             this.update(cx, |p, cx| {
                 p.busy = None;
-                if let Err(e) = r {
-                    p.error = Some(e);
+                match r {
+                    // a mains off switches OVP and OCP off
+                    Ok(_) if action != "on" => p.protection.clear(),
+                    Ok(_) => {}
+                    Err(e) => p.error = Some(e),
                 }
                 p.activate(true);
                 p.refresh_mains(cx);
@@ -165,8 +195,8 @@ impl Render for SupplyPanel {
         let accent = style::kind_color(crate::bench::Kind::Supply);
         let now = self.start.elapsed().as_secs_f64();
         let trend = |name: &str, unit: &str, color: u32, pick: fn(&(f64, f64, f64)) -> f64| XyPlot {
-            x: Axis { unit: "s".into(), range: Some((-TREND_S, 0.0)) },
-            y: Axis { unit: unit.into(), range: None },
+            x: Axis { unit: "s".into(), range: Some((-TREND_S, 0.0)), log: false },
+            y: Axis { unit: unit.into(), range: None, log: false },
             traces: vec![Trace { name: name.into(), color, points: self.trend.iter().map(|p| (p.0 - now, pick(p))).collect() }],
             markers: vec![],
         };
@@ -263,6 +293,14 @@ impl Render for SupplyPanel {
                                     .child(div().w(px(120.)).child(Input::new(&self.ocp)))
                                     .child(button("set-ocp", "Set OCP").warning().disabled(self.busy.is_some()).on_click(cx.listener(|this, _, _, cx| this.protect("ocp", cx)))),
                             )
+                            .child(caption(if self.protection.is_empty() {
+                                "OVP/OCP: none set from here since the last power cycle".to_string()
+                            } else {
+                                format!(
+                                    "on: {} (set from here; the supply does not report it)",
+                                    self.protection.iter().map(|(n, t)| format!("{} {t}", n.to_uppercase())).collect::<Vec<_>>().join(", ")
+                                )
+                            }))
                             .child(
                                 div()
                                     .flex()

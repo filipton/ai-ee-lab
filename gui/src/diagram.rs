@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 pub const CARD_W: f32 = 340.;
 pub const CHIP_W: f32 = 190.;
 pub const CHIP_H: f32 = 50.;
-pub const HEAD_H: f32 = 98.;
+pub const HEAD_H: f32 = 124.;
 pub const PIN_H: f32 = 28.;
 const FOOT: f32 = 12.;
 const GAP_X: f32 = 120.;
