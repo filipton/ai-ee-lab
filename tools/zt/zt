@@ -36,6 +36,7 @@ import re
 import signal
 import struct
 import sys
+import termios
 import time
 import zlib
 from datetime import datetime, timezone
@@ -339,7 +340,10 @@ class Meter:
     def set_mode(self, mode):
         self.switched = True
         target = {"scope": "SCOP", "dmm": "DMM", "gen": "GEN"}[mode]
-        self.write(f"SYST:MODE {target}")
+        try:
+            self.write(f"SYST:MODE {target}")
+        except (OSError, termios.error, serial.SerialException):
+            pass   # the meter can leave USB (new profile) before the flush returns
         if mode == "gen":
             time.sleep(0.5)
             return

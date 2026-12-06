@@ -200,7 +200,9 @@ zt scope set --mdep 16k
 
 - Finds `/dev/ttyACM*` with USB ID `0483:572a` and manufacturer `OpenOSC`, opens it exclusively,
   and checks `*IDN?` (`OpenOSC,<profile>,<serial>,<version>`). Profile `DS1052` = scope screen,
-  `XDM1041` = multimeter screen.
+  `XDM1041` = multimeter screen. Switching between them (`SYST:MODE`) re-enumerates USB: the
+  meter can drop off before the command's flush returns (EIO, seen 2026-12-06), which `zt` treats
+  as the switch starting, then reconnects.
 - Multimeter: `CONF:*` selects the function; readings come from `SYST:DMM:RES?`
   (function code, value, status, range, auto, hold, rel, sequence, timestamp).
 - Scope: settings via `ACQ:SETT?` / `ACQ:STAT?`; measurements via `WAV:SNAP` + `WAV:MEAS?`;
