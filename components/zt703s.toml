@@ -88,3 +88,7 @@ port = "ch1"
 run = "counter -c 1"
 value = "ch1_hz"
 unit = "Hz"
+
+# lab calibration: the factory calibration record (read only over USB), to notice a change.
+[calibration]
+keys = ["calibration.factory"]

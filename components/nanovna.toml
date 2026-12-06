@@ -67,3 +67,12 @@ port = "port2"
 run = "scan {freq}"
 value = "summary.s21_max_db"
 unit = "dB"
+
+# lab calibration: which backup fields are the calibration. max_age_days is a default to adjust per
+# bench (cal_max_age_days); the calibrated range is the frequencies of the calibration arrays.
+[calibration]
+keys = ["calibration"]
+range = "calibration.frequencies_hz"
+sweep = ["status.start_hz", "status.stop_hz"]
+applied = "status.cal_applied"
+max_age_days = 30

@@ -47,3 +47,7 @@ port = "rf"
 run = "scan {freq}"
 value = "level"
 unit = "dBm"
+
+# lab calibration: the level calibration (offsets and correction tables) from the backup.
+[calibration]
+keys = ["level_offset_db", "correction_tables"]

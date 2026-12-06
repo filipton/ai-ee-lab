@@ -52,6 +52,7 @@ ENV_FILE = os.path.join(REPO, ".env")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "ai-ee-lab")
 STATE_FILE = os.path.join(STATE_DIR, "devices.json")
 WIRES_FILE = os.path.join(STATE_DIR, "wires.json")   # temporary wires, per bench file
+CAL_FILE = os.path.join(STATE_DIR, "calibration.json")   # calibration fingerprints seen, per bench file
 BACKUP_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "ai-ee-lab", "backups")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "ai-ee-lab", "firmware")
 SRC_DIR = os.path.join(os.path.dirname(CACHE_DIR), "src")   # git checkouts of firmware built from source
@@ -827,7 +828,109 @@ def backup(bench, name, d, label=None):
     r = run_tool(bench, name, d, ["-j", action, "-o", path], timeout=120)
     if "error" in r:
         raise ToolError(f"{name}: backup failed: {r['error']}")
-    return {**r, "file": path}
+    return {**r, "file": path, **({"calibration": note_calibration(bench, name, path)}
+                                  if "calibration" in bench.type(name) else {})}
+
+
+def calibration_seen(bench, name, path):
+    """The calibration in a backup file (the type's [calibration] keys) as a history entry, seen at
+    the backup's time."""
+    with open(path) as f:
+        b = json.load(f)
+    spec = bench.type(name)["calibration"]
+    fp = hashlib.sha256(json.dumps([dig(b, k) for k in spec["keys"]], sort_keys=True).encode()).hexdigest()[:16]
+    rng = dig(b, spec["range"]) if spec.get("range") else None
+    t = (b.get("time") or now_iso())[:19]
+    return {"fingerprint": fp, "first_seen": t, "last_seen": t, "backup": path,
+            "range_hz": [min(rng), max(rng)] if rng else None,
+            "sweep_hz": [dig(b, k) for k in spec["sweep"]] if spec.get("sweep") else None,
+            "applied": dig(b, spec["applied"]) if spec.get("applied") else None}
+
+
+def note_calibration(bench, name, path):
+    """Records the calibration of a new backup: when its fingerprint was first and last seen. A
+    component without a record starts from its older backups. Returns calibration_state() plus
+    changed (differs from the one recorded before)."""
+    allcal = load_json(CAL_FILE)
+    hist = allcal.setdefault(os.path.abspath(bench.path), {}).setdefault(name, [])
+    news = [] if hist else [f for f in backups(bench, name) if f != path]
+    changed = False
+    for i, f in enumerate(news + [path]):
+        try:
+            seen = calibration_seen(bench, name, f)
+        except (OSError, ValueError):
+            continue   # a backup from an older tool version without these keys
+        if hist and hist[-1]["fingerprint"] == seen["fingerprint"]:
+            hist[-1].update({k: seen[k] for k in ("last_seen", "sweep_hz", "applied", "range_hz")})
+        else:
+            changed = bool(hist)
+            hist.append(seen)
+    save_json(CAL_FILE, allcal)
+    return {**calibration_state(bench, name), "changed": changed}
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def calibration_state(bench, name):
+    """What lab knows of a component's calibration from the fingerprints recorded so far:
+    {seen_since, changed_after, age_days (at least), max_age_days, stale, range_hz, warnings}."""
+    hist = load_json(CAL_FILE).get(os.path.abspath(bench.path), {}).get(name, [])
+    if not hist:
+        return None
+    cur, spec = hist[-1], bench.type(name)["calibration"]
+    since = time.mktime(time.strptime(cur["first_seen"], "%Y-%m-%dT%H:%M:%S"))
+    age = round((time.time() - since) / 86400, 1)
+    limit = bench.setting(name, "cal_max_age_days") or spec.get("max_age_days")
+    warnings = []
+    if limit and age > limit:
+        warnings.append(f"calibration is at least {age} days old (limit {limit})")
+    if cur.get("applied") is False:
+        warnings.append("calibration is not applied")
+    if cur.get("range_hz") and cur.get("sweep_hz") and None not in cur["sweep_hz"] and (
+            cur["sweep_hz"][0] < cur["range_hz"][0] or cur["sweep_hz"][1] > cur["range_hz"][1]):
+        warnings.append(f"sweep {cur['sweep_hz'][0]:g}-{cur['sweep_hz'][1]:g} Hz is outside the calibrated "
+                        f"{cur['range_hz'][0]:g}-{cur['range_hz'][1]:g} Hz")
+    return {"fingerprint": cur["fingerprint"], "seen_since": cur["first_seen"],
+            "changed_after": hist[-2]["last_seen"] if len(hist) > 1 else None, "age_days": age,
+            "max_age_days": limit, "stale": bool(limit and age > limit), "range_hz": cur.get("range_hz"),
+            "backup": cur["backup"], "warnings": warnings}
+
+
+def cmd_calibration(bench, args):
+    names = [args.name] if args.name else [n for n in bench.components if "calibration" in bench.type(n)]
+    devices, out = usb_devices(), []
+    for n in names:
+        if n not in bench.components:
+            raise ToolError(f"no component {n!r} in {bench.path}")
+        if "calibration" not in bench.type(n):
+            raise ToolError(f"{n} ({bench.components[n]['type']}) has no [calibration] in its type")
+        if args.recorded:
+            out.append({"component": n, **(calibration_state(bench, n) or {"unknown": True})})
+            continue
+        d = resolve(bench, n, devices, probe=False)
+        if d["state"] != "connected":
+            out.append({"component": n, "skipped": d["state"], **(calibration_state(bench, n) or {})})
+            continue
+        r = backup(bench, n, d, "calibration")
+        cal = r["calibration"]
+        if not cal["changed"] and cal["backup"] != r["file"]:
+            os.remove(r["file"])   # the calibration is unchanged and its backup exists already
+        out.append({"component": n, **cal})
+    lines = []
+    for c in out:
+        if c.get("unknown") or ("skipped" in c and "seen_since" not in c):
+            lines.append(f"{c['component']}: " + (f"skipped ({c['skipped']}), " if "skipped" in c else "") + "never checked")
+            continue
+        lines.append(f"{c['component']}: " + (f"skipped ({c['skipped']}); " if "skipped" in c else "")
+                     + ("changed since the last check; " if c.get("changed") else "")
+                     + f"unchanged since {c['seen_since']} (at least {c['age_days']} days"
+                     + (f", limit {c['max_age_days']}" if c.get("max_age_days") else "") + ")"
+                     + (f", calibrated {c['range_hz'][0]:g}-{c['range_hz'][1]:g} Hz" if c.get("range_hz") else "")
+                     + "".join(f"\n  warning: {w}" for w in c.get("warnings", [])))
+    emit(args, {"bench": bench.path, "calibrations": out}, "\n".join(lines) or "no component type has [calibration]")
+    return 2 if any(c.get("warnings") for c in out) else 0
 
 
 def backups(bench, name, suffix=".json"):
@@ -1397,6 +1500,8 @@ def cmd_status(bench, args):
             d = resolve(bench, n, devices, probe=not args.no_probe)
         except ToolError as e:   # one broken entry must not hide the others
             d = {"name": n, "type": bench.components[n]["type"], "state": "error", "detail": str(e)}
+        if "calibration" in bench.type(n) and (cal := calibration_state(bench, n)):
+            d["calibration"] = {k: cal[k] for k in ("seen_since", "age_days", "stale", "warnings")}
         num = d.pop("usb_number", None)
         if num:
             new[n] = num
@@ -1409,6 +1514,8 @@ def cmd_status(bench, args):
         extra = ", ".join(f"{k} {d[k]}" for k in ("via", "model", "firmware", "power_w") if k in d)
         text.append(f"{d['name']:<10} {d['state']:<14} {d['type']:<12} {d.get('port', '')}"
                     + (f"  ({extra})" if extra else "") + ("  replugged" if d.get("replugged") else "")
+                    + (f"\n{'':<10} calibration: {'; '.join(d['calibration']['warnings'])}"
+                       if d.get("calibration", {}).get("warnings") else "")
                     + (f"\n{'':<10} {d['detail']}" if "detail" in d else ""))
     emit(args, {"bench": bench.path, "components": out}, "\n".join(text))
 
@@ -1895,6 +2002,7 @@ EXAMPLES = {
                "lab update tinysa --source web", "lab update nanovna --source source --channel prerelease --fetch"],
     "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna --label before-cal",
                "lab -j backup nanovna --image"],
+    "calibration": ["lab calibration", "lab -j calibration nanovna", "lab calibration --recorded"],
     "measure": ["lab measure", "lab -j measure voltage psu.out", "lab measure voltage psu.out --all",
                 "lab measure current psu --using meter", "lab -j measure swr nanovna --freq 14.2M"],
     "restore": ["lab restore meter", "lab -j restore meter --yes", "lab restore meter --list",
@@ -1980,6 +2088,14 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   With --yes it first backs the component up (backup: the file; --no-backup skips it), for STM32
   DFU devices also the whole flash (image), and after the update compares it with that backup
   (differs_from_backup: the tool's restore dry run).
+
+## calibration
+  lab calibration [NAME] reads each calibration with the backup action and records its fingerprint
+  and when it first appeared (older backups count); a changed one keeps that backup.
+  calibrations: [{component, seen_since, changed_after, age_days (at least), max_age_days, stale,
+  range_hz, backup, warnings, changed}]. Exit 2 on a warning: older than max_age_days (type
+  default, bench cal_max_age_days), not applied, sweep outside the calibrated range (NanoVNA).
+  lab status shows the recorded warnings. Before an RF measurement, check lab -j calibration nanovna.
 
 ## measure
   lab measure                         lists quantity, component, port and what that port is wired to
@@ -2179,6 +2295,11 @@ def build_parser():
                         "firmware, settings and calibration as they were; reads the current flash first")
     s.add_argument("--list", action="store_true", help="list this component's backups and flash images")
     s.add_argument("--yes", action="store_true", help="write the values or the image")
+    s = sp("calibration", "how old each calibration is: reads it with the backup action, records its "
+                          "fingerprint and when it first appeared; exit 2 on a warning (too old, not applied, "
+                          "sweep outside the calibrated range)")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--recorded", action="store_true", help="only what was recorded, without asking the devices")
     s = sp("measure", "measure a quantity with whichever instrument can, at a point of the wiring; "
                       "without arguments lists what can be measured where")
     s.add_argument("quantity", nargs="?", help="voltage, current, resistance, level, swr ... (lab measure lists them)")
@@ -2219,7 +2340,7 @@ def main(argv=None):
         bench = Bench(load_env())
         return {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "check": cmd_check,
                 "wire": cmd_wire, "power": cmd_power, "install": cmd_install, "update": cmd_update,
-                "backup": cmd_backup, "restore": cmd_restore, "measure": cmd_measure,
+                "backup": cmd_backup, "restore": cmd_restore, "measure": cmd_measure, "calibration": cmd_calibration,
                 "run": cmd_run}[args.cmd](bench, args) or 0
     except (ToolError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError, OSError) as e:
         if args.json:

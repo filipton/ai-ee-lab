@@ -159,6 +159,7 @@ asset = "OpenOSC-Firmware-{model}-v[0-9.]+\\.OSC"
 | `lab update NAME [--source S] [--channel stable\|prerelease] [--file F] [--fetch] [--force] [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has). Without `--yes` it compares the installed version with the newest release |
 | `lab backup [NAME] [--image]` / `lab restore NAME [--image] [--yes]` | Settings and calibration through the tool, or the whole flash of an STM32 DFU device |
 | `lab wire add A B` / `rm` / `list` / `clear` | Temporary wires for this session |
+| `lab calibration [NAME] [--recorded]` | How old each calibration is and whether it covers the sweep (below) |
 | `lab measure [QUANTITY [POINT]] [--using NAME] [--freq F] [--all]` | Measures with whichever instrument can, at a point of the wiring (below) |
 | `lab install` | Builds tools that need it, links them, adds a command per component (below), writes a bench skill (components, wiring, what is connected, which commands to use) |
 
@@ -308,6 +309,18 @@ agents name what they want measured and where, not which device. A measurement t
 how leads are placed (meter current in series, resistance on an unpowered point) has
 `explicit = "why"` and runs only with `--using NAME`.
 
+## Calibration age
+
+A type's `[calibration]` names the backup fields that hold the calibration (`keys`), and
+optionally the calibrated frequencies (`range`), the sweep (`sweep`), whether it is applied
+(`applied`) and `max_age_days` (the bench's `cal_max_age_days` overrides it). Every backup records
+the fingerprint of those fields in `~/.local/state/ai-ee-lab/calibration.json` with when it was
+first and last seen; a component without a record starts from its older backups. The devices
+store no calibration date, so the age is a lower bound: the calibration is unchanged since it
+was first seen. `lab calibration` takes a fresh reading (keeping the backup only when the
+calibration changed) and warns about age, a calibration that is not applied, or a sweep outside
+the calibrated range; `lab status` repeats the recorded warnings.
+
 ## Per-component commands
 
 `lab install` puts a command named after each component on PATH: `psu read` runs
@@ -349,6 +362,7 @@ a probe.
 | `benches/<name>.toml` | yes | a bench; `benches/filip.toml` is this one |
 | `.env` | no (ignored) | secrets and per-machine values, and `LAB_BENCH=filip` to pick the bench |
 | `~/.local/state/ai-ee-lab/wires.json` | no | temporary wires |
+| `~/.local/state/ai-ee-lab/calibration.json` | no | calibration fingerprints and when they were seen |
 | `~/.local/share/ai-ee-lab/backups/` | no | component backups and flash images (`lab backup`, and before each update) |
 | `~/.cache/ai-ee-lab/firmware/` | no | downloaded and built firmware |
 | `~/.cache/ai-ee-lab/src/` | no | git checkouts of firmware built from source |

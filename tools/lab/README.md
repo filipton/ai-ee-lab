@@ -29,6 +29,7 @@ file, run `lab install` again.
 | `lab update NAME [--source S] [--channel stable\|prerelease] [--file F] [--fetch] [--force] [--yes]` | Firmware of NAME and of what it is reached through; without `--yes` a version check, `--fetch` downloads or builds the file (docs/lab.md, Updates) |
 | `lab backup [NAME] [--label L] [--image]` | Settings and calibration of NAME (or of every component that can) through its tool, into `~/.local/share/ai-ee-lab/backups/<bench>/<name>/`; `--image` reads the whole flash of an STM32 DFU device (it restarts) |
 | `lab restore NAME [--file F] [--image] [--list] [--yes]` | What differs from the newest backup (or F); `--yes` writes it back; `--image --yes` writes the newest flash image back over DFU |
+| `lab calibration [NAME] [--recorded]` | Age of each calibration (unchanged since it was first seen in a backup), range, warnings; exit 2 on a warning (docs/lab.md, Calibration age) |
 | `lab measure [QUANTITY [POINT]] [--using NAME] [--freq F] [--all]` | Measures with the instrument wired to POINT (`psu.out`), else the component reading its own port; without arguments lists what can be measured where (docs/lab.md, Measuring by role) |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
@@ -257,6 +258,11 @@ restore action).
 without `--using` refused with the reason; `level tinysa --freq 100M` (-93 dBm), `impedance
 --freq 14.2M` (open port1), `swr` without `--freq` refused; an unknown quantity and a point no
 instrument reads refused.
+
+`calibration`, 2026-12-06: meter, tinysa and nanovna seeded from their backups (since 20:00), a
+second check kept no duplicate backup, `--recorded`; warnings simulated with a scratch state
+folder (66 days old with a 30-day limit, not applied, sweep 10 kHz-1.5 GHz outside 50 kHz-900 MHz):
+exit 2, and `status` shows them.
 
 `check` and `wire`, 2026-12-06, bridge1 and the meter on USB: `benches/filip.toml` gives no
 issues; with `wire add meter.ch1 psu.out`, `isolation-bypassed` for bridge1 (path through the
