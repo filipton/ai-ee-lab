@@ -160,6 +160,7 @@ asset = "OpenOSC-Firmware-{model}-v[0-9.]+\\.OSC"
 | `lab backup [NAME] [--image]` / `lab restore NAME [--image] [--yes]` | Settings and calibration through the tool, or the whole flash of an STM32 DFU device |
 | `lab wire add A B` / `rm` / `list` / `clear` | Temporary wires for this session |
 | `lab calibration [NAME] [--recorded]` | How old each calibration is and whether it covers the sweep (below) |
+| `lab seq list` / `show NAME` / `run NAME [--set P=V] [--yes]` | Named sequences of steps with saved results (below) |
 | `lab measure [QUANTITY [POINT]] [--using NAME] [--freq F] [--all]` | Measures with whichever instrument can, at a point of the wiring (below) |
 | `lab install` | Builds tools that need it, links them, adds a command per component (below), writes a bench skill (components, wiring, what is connected, which commands to use) |
 
@@ -321,6 +322,19 @@ was first seen. `lab calibration` takes a fresh reading (keeping the backup only
 calibration changed) and warns about age, a calibration that is not applied, or a sweep outside
 the calibrated range; `lab status` repeats the recorded warnings.
 
+## Sequences
+
+`sequences/NAME.toml` is a measurement procedure in terms of the bench: `[params]` and `[[step]]`
+entries. A step is one of `run = "psu set --voltage {v} --yes"` (a component's tool, JSON reply),
+`measure = "voltage psu.out"` (lab measure; `freq`, `using`), `power = "psu cycle"`,
+`wait = 0.5`, or `each = "v"` with `steps = [...]` over a list param; `as = "name"` keeps a
+result, `always = true` marks a cleanup step that runs after a failure or Ctrl+C. `lab seq run`
+writes `run.json` (params, every step with its reply or error, results, summary) and `rows.csv`
+(one row per `each` value) to `~/.local/share/ai-ee-lab/runs/<bench>/NAME-<time>/`, and reports
+min, max, mean and stdev of each numeric column. Steps that switch mains or an output (power,
+`--yes`, `--on`) make the whole sequence need `--yes` and a `lab check` without errors.
+`--set v=1,2,3` overrides a param for one run.
+
 ## Per-component commands
 
 `lab install` puts a command named after each component on PATH: `psu read` runs
@@ -363,6 +377,8 @@ a probe.
 | `.env` | no (ignored) | secrets and per-machine values, and `LAB_BENCH=filip` to pick the bench |
 | `~/.local/state/ai-ee-lab/wires.json` | no | temporary wires |
 | `~/.local/state/ai-ee-lab/calibration.json` | no | calibration fingerprints and when they were seen |
+| `sequences/*.toml` | yes | measurement sequences (`lab seq`) |
+| `~/.local/share/ai-ee-lab/runs/` | no | sequence runs: run.json, rows.csv |
 | `~/.local/share/ai-ee-lab/backups/` | no | component backups and flash images (`lab backup`, and before each update) |
 | `~/.cache/ai-ee-lab/firmware/` | no | downloaded and built firmware |
 | `~/.cache/ai-ee-lab/src/` | no | git checkouts of firmware built from source |

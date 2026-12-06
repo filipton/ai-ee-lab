@@ -30,6 +30,7 @@ file, run `lab install` again.
 | `lab backup [NAME] [--label L] [--image]` | Settings and calibration of NAME (or of every component that can) through its tool, into `~/.local/share/ai-ee-lab/backups/<bench>/<name>/`; `--image` reads the whole flash of an STM32 DFU device (it restarts) |
 | `lab restore NAME [--file F] [--image] [--list] [--yes]` | What differs from the newest backup (or F); `--yes` writes it back; `--image --yes` writes the newest flash image back over DFU |
 | `lab calibration [NAME] [--recorded]` | Age of each calibration (unchanged since it was first seen in a backup), range, warnings; exit 2 on a warning (docs/lab.md, Calibration age) |
+| `lab seq list\|show\|run NAME [--set P=V] [-o DIR] [-q] [--yes]` | Sequences in `sequences/` (docs/lab.md, Sequences): `rf-check` (tinySA level and NanoVNA SWR per frequency), `psu-steps` (supply steps read back by the meter and the supply) |
 | `lab measure [QUANTITY [POINT]] [--using NAME] [--freq F] [--all]` | Measures with the instrument wired to POINT (`psu.out`), else the component reading its own port; without arguments lists what can be measured where (docs/lab.md, Measuring by role) |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
@@ -263,6 +264,12 @@ instrument reads refused.
 second check kept no duplicate backup, `--recorded`; warnings simulated with a scratch state
 folder (66 days old with a 30-day limit, not applied, sweep 10 kHz-1.5 GHz outside 50 kHz-900 MHz):
 exit 2, and `status` shows them.
+
+`seq`, 2026-12-06: `list`, `show` (nested steps, components, energizing steps); `run rf-check`
+(3 rows in 15 s, CSV and summary), `--set freq=...`, Ctrl+C during the loop (partial row kept,
+`interrupted`), a failing step followed by an `always` step (ran; the next normal step skipped;
+exit 1), a sequence given as a file path. `run psu-steps` without `--yes` refused; not run with
+`--yes` yet (it switches the supply output on).
 
 `check` and `wire`, 2026-12-06, bridge1 and the meter on USB: `benches/filip.toml` gives no
 issues; with `wire add meter.ch1 psu.out`, `isolation-bypassed` for bridge1 (path through the

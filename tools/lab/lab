@@ -23,6 +23,7 @@ AI agents: start with 'lab guide' (workflows, JSON fields, safety) and 'lab -j c
 Run 'lab <command> -h' for the options and examples of each command.
 """
 import argparse
+import csv
 import glob
 import hashlib
 import html
@@ -31,6 +32,7 @@ import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -54,6 +56,8 @@ STATE_FILE = os.path.join(STATE_DIR, "devices.json")
 WIRES_FILE = os.path.join(STATE_DIR, "wires.json")   # temporary wires, per bench file
 CAL_FILE = os.path.join(STATE_DIR, "calibration.json")   # calibration fingerprints seen, per bench file
 BACKUP_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "ai-ee-lab", "backups")
+SEQ_DIR = os.path.join(REPO, "sequences")
+RUNS_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "ai-ee-lab", "runs")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "ai-ee-lab", "firmware")
 SRC_DIR = os.path.join(os.path.dirname(CACHE_DIR), "src")   # git checkouts of firmware built from source
 GITHUB_API = "https://api.github.com"
@@ -66,6 +70,7 @@ COMMAND_NAME = re.compile(r"[a-z][a-z0-9_-]*")
 TOOL_TIMEOUT = 15   # s: longest a tool's identify may take (a supply answers in under 1 s)
 SWITCH_SETTLE = 10  # s: longest wait for a Home Assistant switch to report its new state
 BOOT_WAIT = 30      # s: longest wait for a component to answer after mains on
+OFF_TIME = 3.0      # s: mains off during a power cycle
 
 
 class ToolError(Exception):
@@ -1646,32 +1651,34 @@ def cmd_wire(bench, args):
          or "no temporary wires")
 
 
-def cmd_power(bench, args):
-    if args.name not in bench.components:
-        raise ToolError(f"no component {args.name!r} in {bench.path}")
-    path, devices = mains_path(bench, args.name), usb_devices()
+def power(bench, name, action, yes=False, off_time=OFF_TIME):
+    """Mains of a component through the switches upstream of its mains input: status, on, off or
+    cycle (all but status need yes). Returns the reply of lab power."""
+    if name not in bench.components:
+        raise ToolError(f"no component {name!r} in {bench.path}")
+    path, devices = mains_path(bench, name), usb_devices()
     if not path:
-        raise ToolError(f"nothing between {args.name}'s mains input and the wall can switch "
-                        f"(lab show {args.name}: add the plug or relay and its [[wire]] to the bench file)")
-    outputs = {f"{args.name}.{p}": bench.wired_to(f"{args.name}.{p}")
-               for p, spec in bench.type(args.name).get("ports", {}).items() if spec.get("dir") == "out"}
-    d = {"name": args.name, "action": args.action, "outputs": outputs}
-    if args.action == "status":
+        raise ToolError(f"nothing between {name}'s mains input and the wall can switch "
+                        f"(lab show {name}: add the plug or relay and its [[wire]] to the bench file)")
+    outputs = {f"{name}.{p}": bench.wired_to(f"{name}.{p}")
+               for p, spec in bench.type(name).get("ports", {}).items() if spec.get("dir") == "out"}
+    d = {"name": name, "action": action, "outputs": outputs}
+    if action == "status":
         try:
             d["switches"] = [switch(bench, r, devices) for r in path]
         except ToolError as e:
-            raise ToolError(f"{e} (mains state of {args.name} unknown)") from e
+            raise ToolError(f"{e} (mains state of {name} unknown)") from e
     else:
-        if not args.yes:
+        if not yes:
             wired = "; ".join(f"{o} -> {', '.join(w)}" for o, w in outputs.items() if w) or "nothing wired to its outputs"
-            raise ToolError(f"power {args.action} switches the mains of {args.name} and with it its outputs "
+            raise ToolError(f"power {action} switches the mains of {name} and with it its outputs "
                             f"({wired}); needs --yes")
-        if args.action in ("on", "cycle"):
+        if action in ("on", "cycle"):
             errors = [i["message"] for i in check_bench(bench, usb_present(bench, devices, False))[0]
                       if i["level"] == "error"]
             if errors:
                 raise ToolError("lab check reports errors, not switching on: " + "; ".join(errors))
-        if args.action in ("off", "cycle"):
+        if action in ("off", "cycle"):
             failed = []
             for r in path:   # the nearest switch that works; a further one cuts the same mains
                 try:
@@ -1683,21 +1690,27 @@ def cmd_power(bench, args):
                 raise ToolError("no switch on the mains path answered: " + "; ".join(failed))
             if failed:
                 d["skipped"] = failed
-            if args.action == "cycle":
-                time.sleep(args.off_time)
-        if args.action in ("on", "cycle"):
+            if action == "cycle":
+                time.sleep(off_time)
+        if action in ("on", "cycle"):
             d["switched_on"] = [switch(bench, r, devices, True) for r in reversed(path)]
         d["switches"] = [switch(bench, r, usb_devices()) for r in path]
     states = [s_["state"] for s_ in d["switches"]]
     d["mains"] = "on" if all(x == "on" for x in states) else "off" if "off" in states else "unknown"
-    if args.action in ("on", "cycle") and "identify" in bench.type(args.name).get("actions", {}):
-        a = wait_answer(bench, args.name)
+    if action in ("on", "cycle") and "identify" in bench.type(name).get("actions", {}):
+        a = wait_answer(bench, name)
         d["answer"] = {k: v for k, v in a.items() if k not in ("name", "type", "usb_number") and v is not None}
         if a["state"] != "connected":
-            raise ToolError(f"mains is on, but {args.name} did not answer within {BOOT_WAIT} s: {a.get('detail', a['state'])}")
-        read = bench.type(args.name)["actions"].get("read")
+            raise ToolError(f"mains is on, but {name} did not answer within {BOOT_WAIT} s: {a.get('detail', a['state'])}")
+        read = bench.type(name)["actions"].get("read")
         if read:
-            d["read"] = run_tool(bench, args.name, a, ["-j", read])
+            d["read"] = run_tool(bench, name, a, ["-j", read])
+    return d
+
+
+def cmd_power(bench, args):
+    d = power(bench, args.name, args.action, args.yes, args.off_time)
+    outputs = d["outputs"]
     text = [f"{args.name} mains {d['mains']}"]
     text += [f"  {s_['port']}: {s_['state']}" + (f", {s_['power_w']:g} W" if s_.get("power_w") is not None else "")
              + (f" ({s_['detail']})" if s_.get("detail") else "") for s_ in d["switches"]]
@@ -1971,6 +1984,225 @@ def cmd_measure(bench, args):
     return 0 if good else 1
 
 
+# ---------------------------------------------------------------- sequences
+
+STEP_KINDS = ("run", "measure", "power", "wait", "each")
+
+
+def seq_file(name):
+    path = name if name.endswith(".toml") and os.path.exists(name) else os.path.join(SEQ_DIR, name + ".toml")
+    if not os.path.exists(path):
+        raise ToolError(f"no sequence {name!r} in {SEQ_DIR} (lab seq list)")
+    return path
+
+
+def seq_value(text):
+    for kind in (int, float):
+        try:
+            return kind(text)
+        except ValueError:
+            pass
+    return text
+
+
+def load_seq(bench, name, sets):
+    """The sequence file and its params with --set NAME=V or NAME=V1,V2 applied; checks every step."""
+    path = seq_file(name)
+    with open(path, "rb") as f:
+        q = tomllib.load(f)
+    params = dict(q.get("params", {}))
+    for kv in sets or []:
+        k, eq, v = kv.partition("=")
+        if not k or not eq:
+            raise ToolError(f"--set {kv}: use NAME=VALUE or NAME=V1,V2,...")
+        vals = [seq_value(x) for x in v.split(",")]
+        params[k] = vals if len(vals) > 1 or isinstance(params.get(k), list) else vals[0]
+    for st in walk(q.get("step", [])):
+        kinds = [k for k in STEP_KINDS if k in st]
+        if len(kinds) != 1:
+            raise ToolError(f"{path}: a step needs exactly one of {', '.join(STEP_KINDS)}: {st}")
+        if "each" in st and not isinstance(params.get(st["each"]), list):
+            raise ToolError(f"{path}: each = {st['each']!r} needs a list in [params]")
+        who = step_component(st)
+        if who and who not in bench.components:
+            raise ToolError(f"{path}: no component {who!r} in {bench.path}")
+    return path, q, params
+
+
+def walk(steps, depth=0, with_depth=False):
+    for st in steps:
+        yield (depth, st) if with_depth else st
+        yield from walk(st.get("steps", []), depth + 1, with_depth)
+
+
+def step_component(st):
+    if "run" in st or "power" in st:
+        return (st.get("run") or st["power"]).split()[0]
+    if "measure" in st:
+        words = st["measure"].split()
+        return st.get("using") or (split_port(words[1])[0] if len(words) > 1 else None)
+    return None
+
+
+def energizes(st):
+    """A step that switches mains or an output: power, or a tool command with --yes or --on."""
+    return "power" in st or ("run" in st and bool({"--yes", "--on"} & set(st["run"].split())))
+
+
+def describe_step(st):
+    k = next(k for k in STEP_KINDS if k in st)
+    return f"{k} {st[k]}" + (f" as {st['as']}" if "as" in st else "") + (" (always)" if st.get("always") else "")
+
+
+class SeqRun:
+    """One run of a sequence: steps in order; after a failure or Ctrl+C only the always steps."""
+
+    def __init__(self, bench, params, quiet):
+        self.bench, self.params, self.quiet = bench, params, quiet
+        self.log, self.rows, self.results = [], [], {}
+
+    def say(self, line):
+        if not self.quiet:
+            print(line, flush=True)
+
+    def step(self, st, env, row):
+        fill = lambda x: str(x).format(**env)
+        entry = {"step": describe_step(st), "time": now_iso()}
+        self.log.append(entry)
+        try:
+            if "each" in st:
+                for v in self.params[st["each"]]:
+                    self.say(f"{st['each']} = {v}")
+                    inner_env, inner_row = {**env, st["each"]: v}, {**(row or {}), st["each"]: v}
+                    try:
+                        for sub in st.get("steps", []):
+                            self.step(sub, inner_env, inner_row)
+                    finally:   # a pass cut short by a failure or Ctrl+C keeps what it measured
+                        if len(inner_row) > len(row or {}) + 1 or not st.get("steps"):
+                            self.rows.append(inner_row)
+                return
+            if "wait" in st:
+                time.sleep(float(fill(st["wait"])))
+                return
+            if "run" in st:
+                argv = shlex.split(fill(st["run"]))
+                d = resolve(self.bench, argv[0], usb_devices(), probe=False)
+                if d["state"] != "connected":
+                    raise ToolError(f"{argv[0]} is {d['state']}: {d.get('detail', '')}")
+                result = run_tool(self.bench, argv[0], d, ["-j"] + argv[1:], timeout=float(st.get("timeout", 60)))
+                if "error" in result:
+                    raise ToolError(f"{argv[0]}: {result['error']}")
+                value = result
+            elif "measure" in st:
+                words = shlex.split(fill(st["measure"]))
+                cands = measure_candidates(self.bench, words[0], words[1] if len(words) > 1 else None, st.get("using"))
+                if not cands:
+                    raise ToolError(f"nothing measures {fill(st['measure'])}")
+                result = take_reading(self.bench, cands[0], usb_devices(), fill(st["freq"]) if "freq" in st else None)
+                if "value" not in result:
+                    raise ToolError(f"{cands[0]['component']}: {result.get('error') or result.get('skipped')}")
+                value = result["value"]
+                result = {k: v for k, v in result.items() if k != "reply"}
+            else:
+                name, action = fill(st["power"]).split()
+                result = value = power(self.bench, name, action, yes=True)
+            entry["result"] = result
+            if "as" in st:
+                target = self.results if row is None else row
+                if isinstance(value, dict):
+                    target.update({f"{st['as']}.{k}": v for k, v in value.items() if not isinstance(v, (dict, list))})
+                else:
+                    target[st["as"]] = value
+            self.say(f"  {fill(describe_step(st))}" + (f" -> {value}" if "as" in st and not isinstance(value, dict) else ""))
+        except ToolError as e:
+            entry["error"] = str(e)
+            raise
+
+
+def summarize_rows(rows):
+    """min / max / mean / stdev of every numeric column."""
+    cols = {}
+    for r in rows:
+        for k, v in r.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                cols.setdefault(k, []).append(v)
+    return {k: {"min": min(v), "max": max(v), "mean": statistics.fmean(v),
+                "stdev": statistics.stdev(v) if len(v) > 1 else 0.0, "n": len(v)} for k, v in cols.items()}
+
+
+def cmd_seq(bench, args):
+    if args.action == "list":
+        seqs = []
+        for f in sorted(glob.glob(os.path.join(SEQ_DIR, "*.toml"))):
+            with open(f, "rb") as fh:
+                seqs.append({"name": os.path.basename(f)[:-5], "description": tomllib.load(fh).get("description", ""), "file": f})
+        emit(args, {"dir": SEQ_DIR, "sequences": seqs},
+             "\n".join(f"{q['name']:<20} {q['description']}" for q in seqs) or f"no sequences in {SEQ_DIR}")
+        return 0
+    if not args.name:
+        raise ToolError(f"lab seq {args.action} needs the sequence NAME (lab seq list)")
+    path, q, params = load_seq(bench, args.name, args.set)
+    seq_name = os.path.basename(path)[:-5]
+    steps = q.get("step", [])
+    names = sorted({c for st in walk(steps) if (c := step_component(st))})
+    hot = [describe_step(st) for st in walk(steps) if energizes(st)]
+    if args.action == "show":
+        devices = usb_devices()
+        states = {n: resolve(bench, n, devices, probe=False)["state"] for n in names}
+        plan = {"name": args.name, "file": path, "description": q.get("description", ""), "params": params,
+                "steps": ["  " * dep + describe_step(st) for dep, st in walk(steps, with_depth=True)],
+                "components": states, "energizes": hot}
+        emit(args, plan, "\n".join([f"{args.name}: {plan['description']}", f"params: {params}"]
+                                    + [f"  {x}" for x in plan["steps"]]
+                                    + [f"components: " + ", ".join(f"{n} ({s_})" for n, s_ in states.items())]
+                                    + ([f"energizes (needs --yes): {'; '.join(hot)}"] if hot else [])))
+        return 0
+    if hot and not args.yes:
+        raise ToolError(f"{args.name} switches mains or outputs ({'; '.join(hot)}); needs --yes, only when the user asked")
+    if hot:
+        errors = [i["message"] for i in check_bench(bench, usb_present(bench, usb_devices(), False))[0]
+                  if i["level"] == "error"]
+        if errors:
+            raise ToolError("lab check reports errors, not running: " + "; ".join(errors))
+    devices = usb_devices()
+    missing = {n: st for n in names if (st := resolve(bench, n, devices, probe=False)["state"]) not in ("connected", "on", "off")}
+    if missing:
+        raise ToolError("not ready: " + ", ".join(f"{n} {st}" for n, st in missing.items()))
+    out_dir = args.output or os.path.join(RUNS_DIR, os.path.basename(bench.path)[:-5],
+                                          f"{seq_name}-{time.strftime('%Y%m%d-%H%M%S')}")
+    os.makedirs(out_dir, exist_ok=True)
+    run = SeqRun(bench, params, args.json or args.quiet)
+    failed, interrupted, started = None, False, now_iso()
+    for st in steps:
+        if (failed or interrupted) and not st.get("always"):
+            continue
+        try:
+            run.step(st, params, None)
+        except ToolError as e:
+            failed = failed or str(e)
+            run.say(f"  failed: {e}")
+        except KeyboardInterrupt:
+            interrupted = True
+            run.say("  interrupted: running the always steps")
+    record = {"sequence": seq_name, "file": path, "bench": bench.path, "params": params, "started": started,
+              "ended": now_iso(), "failed": failed, "interrupted": interrupted, "results": run.results,
+              "rows": run.rows, "summary": summarize_rows(run.rows), "steps": run.log, "dir": out_dir}
+    save_json(os.path.join(out_dir, "run.json"), record)
+    if run.rows:
+        cols = list(dict.fromkeys(k for r in run.rows for k in r))
+        with open(os.path.join(out_dir, "rows.csv"), "w", newline="") as f:
+            w = csv.DictWriter(f, cols)
+            w.writeheader()
+            w.writerows(run.rows)
+        record["csv"] = os.path.join(out_dir, "rows.csv")
+    text = [f"{seq_name}: " + ("failed: " + failed if failed else "interrupted" if interrupted else "done")
+            + f", {len(run.rows)} rows in {out_dir}"]
+    text += [f"  {k}: min {v['min']:g}, max {v['max']:g}, mean {v['mean']:g}, stdev {v['stdev']:g}"
+             for k, v in record["summary"].items()]
+    emit(args, {k: v for k, v in record.items() if k != "steps"}, "\n".join(text))
+    return 1 if failed else 2 if interrupted else 0
+
+
 def cmd_run(bench, args):
     if args.name not in bench.components:
         raise ToolError(f"no component {args.name!r} in {bench.path}")
@@ -2003,6 +2235,8 @@ EXAMPLES = {
     "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna --label before-cal",
                "lab -j backup nanovna --image"],
     "calibration": ["lab calibration", "lab -j calibration nanovna", "lab calibration --recorded"],
+    "seq": ["lab seq list", "lab seq show rf-check", "lab seq run rf-check", "lab -j seq run rf-check --set freq=7M,14M,28M -q",
+            "lab seq run psu-steps --set volts=1,2,3 --yes"],
     "measure": ["lab measure", "lab -j measure voltage psu.out", "lab measure voltage psu.out --all",
                 "lab measure current psu --using meter", "lab -j measure swr nanovna --freq 14.2M"],
     "restore": ["lab restore meter", "lab -j restore meter --yes", "lab restore meter --list",
@@ -2097,6 +2331,17 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   default, bench cal_max_age_days), not applied, sweep outside the calibrated range (NanoVNA).
   lab status shows the recorded warnings. Before an RF measurement, check lab -j calibration nanovna.
 
+## seq
+  Sequences are sequences/NAME.toml: [params] and [[step]] entries, each one of run = "COMPONENT
+  tool args" (JSON reply), measure = "QUANTITY POINT" (freq, using), power = "NAME on|off|cycle",
+  wait = seconds, each = "PARAM" with steps = [...] (one row per value); as = "name" keeps the
+  result; always = true runs after a failure or Ctrl+C (switch outputs off there). {param} fills in.
+  lab seq show NAME prints the steps, the components and what energizes. lab seq run NAME saves
+  run.json (every step) and rows.csv under ~/.local/share/ai-ee-lab/runs/<bench>/; JSON: failed,
+  interrupted, results, rows, summary (min/max/mean/stdev per numeric column), dir, csv.
+  A sequence with power steps or tool commands with --yes/--on needs --yes and a clean lab check.
+  Exit 1 when a step failed, 2 when interrupted.
+
 ## measure
   lab measure                         lists quantity, component, port and what that port is wired to
   lab -j measure voltage psu.out      {quantity, point, value, unit, readings: [{component, port, at,
@@ -2126,6 +2371,7 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   "is there newer firmware?"         lab -j update meter (also nanovna, psu for its bridge)
   "save the settings / calibration"  lab backup (all) or lab backup NAME
   "what is the supply putting out?"  lab -j measure voltage psu.out
+  "run the supply step test"         lab seq show psu-steps, then lab seq run psu-steps --yes
   "power-cycle the supply" / "the    lab -j power psu cycle --yes (only on request); check
    supply tripped"                   read.status afterwards, report it if the output is not off
   "read the supply / the meter"      lab run psu -j read / lab run meter -j dmm
@@ -2160,7 +2406,7 @@ SKILL_DESCRIPTION = (
     "a mirror, a web folder or a build from source with patches (lab update) with a settings, "
     "calibration and flash image backup first, backup and restore "
     "(lab backup, lab restore), measuring a quantity with whichever instrument is wired to a point "
-    "(lab measure voltage psu.out), and running an instrument's tool "
+    "(lab measure voltage psu.out), named measurement sequences with saved results (lab seq), and running an instrument's tool "
     "against the right device. Use first when the user asks what is on the bench, what is connected, how "
     "something is wired, whether probing or plugging something in makes a ground loop, before using "
     "several instruments together, wants to switch the supply's mains or power-cycle it, update "
@@ -2260,7 +2506,7 @@ def build_parser():
                     "(relay, smart plug): status, on, off, cycle; on/cycle wait for it to answer")
     s.add_argument("name")
     s.add_argument("action", choices=["status", "on", "off", "cycle"])
-    s.add_argument("--off-time", type=float, default=3.0, help="seconds off during cycle (default 3)")
+    s.add_argument("--off-time", type=float, default=OFF_TIME, help=f"seconds off during cycle (default {OFF_TIME:g})")
     s.add_argument("--yes", action="store_true", help="required for on, off and cycle")
     s = sp("install", f"link a command per component (psu -> lab run psu) after a clash check, build tools "
                       f"that need it, write the {BENCH_SKILL} skill; exit 2 when something was refused")
@@ -2308,6 +2554,14 @@ def build_parser():
     s.add_argument("--using", metavar="NAME", help="this component only")
     s.add_argument("--freq", help="frequency for RF measurements, e.g. 14.2M")
     s.add_argument("--all", action="store_true", help="read every instrument that can, not only the first")
+    s = sp("seq", "named sequences of steps (tool commands, measurements, power, waits, loops) from "
+                  "sequences/NAME.toml; run saves every result and a CSV of the loop rows")
+    s.add_argument("action", choices=["list", "show", "run"])
+    s.add_argument("name", nargs="?", help="sequence name (sequences/NAME.toml) or a .toml path")
+    s.add_argument("--set", action="append", metavar="NAME=VALUE", help="override a param; V1,V2 for a list")
+    s.add_argument("-o", "--output", help="folder for run.json and rows.csv (default ~/.local/share/ai-ee-lab/runs/...)")
+    s.add_argument("-q", "--quiet", action="store_true", help="no progress lines, only the summary")
+    s.add_argument("--yes", action="store_true", help="required when a step switches mains or an output")
     s = sp("run", "run a component's tool against its device: lab run psu -j read")
     s.add_argument("name")
     s.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the tool")
@@ -2340,7 +2594,7 @@ def main(argv=None):
         bench = Bench(load_env())
         return {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "check": cmd_check,
                 "wire": cmd_wire, "power": cmd_power, "install": cmd_install, "update": cmd_update,
-                "backup": cmd_backup, "restore": cmd_restore, "measure": cmd_measure, "calibration": cmd_calibration,
+                "backup": cmd_backup, "restore": cmd_restore, "measure": cmd_measure, "calibration": cmd_calibration, "seq": cmd_seq,
                 "run": cmd_run}[args.cmd](bench, args) or 0
     except (ToolError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError, OSError) as e:
         if args.json:

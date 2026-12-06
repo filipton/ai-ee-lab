@@ -1,0 +1,25 @@
+description = "Step the supply output through a list of voltages and read it back with the meter and the supply"
+
+[params]
+volts = [1.0, 2.0, 3.3, 5.0]
+current = 0.05   # A limit
+settle = 1.0     # s after each step
+
+[[step]]
+run = "psu set --voltage 0 --current {current}"
+
+[[step]]
+run = "psu output on --yes"
+
+[[step]]
+each = "volts"
+steps = [
+  { run = "psu set --voltage {volts} --yes" },
+  { wait = "{settle}" },
+  { measure = "voltage psu.out", as = "meter_v" },
+  { run = "psu read", as = "psu" },
+]
+
+[[step]]
+run = "psu output off --yes"
+always = true

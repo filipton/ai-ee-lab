@@ -1,0 +1,16 @@
+description = "Level on the tinySA and SWR on the NanoVNA at a few frequencies (nothing energized)"
+
+[params]
+freq = ["10M", "100M", "433.92M"]
+
+[[step]]
+run = "nanovna status"
+as = "vna"
+
+[[step]]
+each = "freq"
+steps = [
+  { measure = "level tinysa", freq = "{freq}", as = "level_dbm" },
+  { measure = "swr nanovna", freq = "{freq}", as = "swr" },
+  { measure = "impedance nanovna", freq = "{freq}", as = "z" },
+]
