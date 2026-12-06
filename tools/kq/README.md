@@ -77,9 +77,14 @@ serial `set` values are not kept. The OCP trip made with `M100000000` read as st
 After those tests (same day, several power cycles later) `01` (set voltage) with the output off
 made the output live at the new setpoint: multimeter 1.003 V, while `02` read 0 V and `kq read`
 said `off`. Frame by frame: `09 1` nothing, `01 001000` output to 1.003 V, `03`, `09 2` no change.
-It happened right after a power cycle and again after `07`+`08`. `kq output off` ends it
-(`forced_stage_ended`). Cause not known: it looks like the stage forced on by `M`, and an `M`
-frame was sent before the cycles; whether `01` did this before that `M` frame was never measured.
+It happened right after a power cycle, after a cycle with 30 s off, and after `07`+`08`. `08`
+alone does not end it; `kq output off` does (`07`+`08`, `forced_stage_ended`). Once the output
+read 0 V for about a second after `set` and rose to the setpoint some seconds later, so an `08`
+sent right after `set` does not help. Readings were sometimes 0 V / `off` and sometimes the
+setpoint / `on` while the output was live. Cause not known: it behaves like the stage forced on
+by `M`, and an `M` frame was sent before; whether `01` did this before that frame was never
+measured. Until this is understood, measure the output after `kq set` and switch it off with
+`kq output off`.
 
 `kq relay` drives the relay module on the bridge's D0 pad (see `bridge/README.md`): it sends
 `<!r1...>` (energize), `<!r0...>` (release) or `<!r?...>` (read) to the bridge, which answers

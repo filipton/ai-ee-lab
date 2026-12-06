@@ -697,9 +697,10 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
     cycle --yes): it cleared an OVP and an OCP trip and switched off OVP set with 'ovp'. The
     supply comes back with the output off and its stored setpoints (4.3 V instead of the 1 V
     set over serial): serial 'set' values are not kept.
-  - Seen after an M frame and several power cycles: 'set' with the output off made the output
-    live at the new voltage while readings said 0 V / off (multimeter 1.003 V). Cause not known
-    (tools/kq/README.md). Check the output with a meter after 'set'; 'output off' ends it.
+  - Seen after an M frame and several power cycles (also one with 30 s off): 'set' with the
+    output off made the output live at the new voltage, sometimes seconds later, while readings
+    could say 0 V / off. Cause not known (tools/kq/README.md). Measure the output after 'set';
+    'output off' (07+08) ends it, 08 alone does not.
   - An OCP trip made with M100000000 while the output was on read as status "off" (voltage
     decaying to 0), not "trip"; 'output on' then gave 0 V until a power cycle. One OVP trip reset the voltage setpoint to 0,
     one made with ovp/R kept it: check before 'output on'.
