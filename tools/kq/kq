@@ -40,6 +40,7 @@ TOOL = "kq"
 # The supply itself has no USB: these are common USB-UART adapters. Each candidate port is
 # confirmed with the firmware query before use.
 USB_IDS = [
+    (0x1209, 0x000b),   # KQ UART Bridge: XIAO RP2040 firmware in tools/kq/bridge
     (0x1a86, 0x7523),   # CH340
     (0x10c4, 0xea60),   # CP2102 (built into SPPS models with a USB port)
     (0x0403, 0x6001),   # FT232R
@@ -56,6 +57,12 @@ F_SET_V, F_READ_V, F_SET_I, F_READ_I = "1", "2", "3", "4"
 F_LOCK_BUTTONS, F_FIRMWARE, F_ON, F_OFF, F_PANEL = "5", "6", "7", "8", "9"
 F_OCP, F_OVP = "Q", "R"     # undocumented, found by probing firmware U4.0
 READ_ONLY = {F_READ_V, F_READ_I, F_FIRMWARE}
+# The supply answers in 26-32 ms, but about 1 reply in 1000 stays inside it until the next frame
+# arrives (measured: it then starts 2-5 ms after that frame, at the UART byte rate). A read-only
+# request with no reply after this long is followed by the same frame to address 002, which the
+# supply ignores: its bytes release the held reply without leaving a new reply held.
+RESEND_AFTER = 0.3
+NUDGE_ADDRESS = "002"
 
 
 # ---------------------------------------------------------------- generic helpers
@@ -281,16 +288,25 @@ class Device:
                         print(f"<- <{payload}>", file=sys.stderr)
                     yield time.time(), payload
 
-    def receive(self, func):
+    def receive(self, func, timeout=None):
         """Reply whose function digit is `func`. Late replies to earlier frames (the supply
         lags by up to ~3 s while its panel is in use) are skipped."""
-        for _, payload in self.frames(self.timeout):
+        timeout = timeout or self.timeout
+        for _, payload in self.frames(timeout):
             if len(payload) == 11 and payload[1] == func:
                 return payload
-        raise ToolError(f"no reply to function {func} within {self.timeout:g} s")
+        raise ToolError(f"no reply to function {func} within {timeout:g} s")
 
     def query(self, func, data="000000000"):
-        self.send(f"<0{func}{data}>")
+        frame = f"<0{func}{data}>"
+        self.send(frame)
+        if func in READ_ONLY:
+            try:
+                return self.receive(func, RESEND_AFTER)
+            except ToolError:
+                if self.verbose:
+                    print(f"! no reply in {RESEND_AFTER:g} s, nudging", file=sys.stderr)
+                self.send(f"<0{func}{data[:6]}{NUDGE_ADDRESS}>")
         return self.receive(func)
 
     def command(self, func, data="000000000"):
@@ -637,9 +653,13 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
     the supply's UART until a power cycle.
   - Replies can arrive up to ~3 s late while someone uses the panel; kq matches replies by
     function code. 07/08 answer <17OK...>/<18OK...>; 5, Q and R get no reply.
+  - About 1 reply in 1000 stays inside the supply until the next frame arrives. After 0.3 s
+    without a reply to a read-only request (02, 04, 06), kq sends the same frame to address
+    002, which the supply ignores; its bytes release the held reply. -v shows it.
   - Wiring: adapter at 3.3 V logic. A 5 V adapter or a ground loop through the UART GND has
     shifted the real output (multimeter 4.34 V while the supply reported 3.90 V). If readings
     and a multimeter disagree, suspect the wiring first.
+    The isolated bridge in tools/kq/bridge (USB 1209:000b) has no GND link to the supply.
 
 ## Safety (do not skip)
   - output on, set while the output is on, raw non-read frames and lock-buttons need --yes;

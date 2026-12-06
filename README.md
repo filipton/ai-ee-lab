@@ -78,6 +78,7 @@ ai-ee-lab/
 └── tools/
     ├── zt/                    ZOYI ZT-703S (OpenOSC)
     ├── kq/                    KUAIQU / Nice-Power bench supply
+    │   └── bridge/            isolated USB-UART bridge firmware (XIAO RP2040) and schematic
     ├── nanovna/               NanoVNA-H vector network analyzer
     └── tinysa/                tinySA spectrum analyzer / signal generator
 ```

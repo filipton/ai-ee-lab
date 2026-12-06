@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 800" width="1120" height="800" font-family="DejaVu Sans, Arial, sans-serif">
+  <title>KQ UART bridge: Seeed XIAO RP2040 to the supply header through two PC817 optocouplers</title>
+  <rect width="1120" height="800" fill="#ffffff"/>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8b0000"/>
+    </marker>
+  </defs>
+
+  <!-- isolation barrier -->
+  <line x1="550" y1="30" x2="550" y2="720" stroke="#c00000" stroke-width="2" stroke-dasharray="10 7"/>
+  <text x="535" y="40" font-size="17" fill="#c00000" text-anchor="end">USB side</text>
+  <text x="565" y="40" font-size="17" fill="#c00000">PSU side</text>
+  <text x="560" y="752" font-size="15" fill="#c00000" text-anchor="middle">No wire crosses the dashed line. XIAO GND and PSU GND are never connected.</text>
+  <text x="560" y="775" font-size="13" fill="#555" text-anchor="middle">Dot = joined. A wire that hops over another is not connected to it. Optocouplers drawn as seen from the top, dot = pin 1.</text>
+
+  <!-- wires -->
+  <g stroke="#1a6b1a" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- USB side -->
+    <path d="M210,200 H390"/>                                 <!-- 3V3 to R1 -->
+    <path d="M440,200 H490"/>                                 <!-- R1 to U2 pin 1 -->
+    <path d="M300,200 V560 H490"/>                            <!-- 3V3 to U3 pin 4 -->
+    <path d="M210,280 H294 A6,6 0 0 1 306,280 H490"/>         <!-- D6 to U2 pin 2 -->
+    <path d="M210,480 H294 A6,6 0 0 1 306,480 H490"/>         <!-- D7 to U3 pin 3 -->
+    <path d="M250,480 V545"/>                                 <!-- D7 to R5 -->
+    <path d="M250,595 V660 H210"/>                            <!-- R5 to XIAO GND -->
+    <!-- PSU side -->
+    <path d="M920,80 H720 V115"/>                             <!-- 3V3 to R2 -->
+    <path d="M720,165 V200"/>                                 <!-- R2 to RX node -->
+    <path d="M610,200 H920"/>                                 <!-- U2 pin 4 to PSU RX -->
+    <path d="M610,280 H660 V480 H610"/>                       <!-- U2 pin 3 and U3 pin 2 to GND -->
+    <path d="M660,380 H920"/>                                 <!-- GND to PSU GND -->
+    <path d="M920,560 H805"/>                                 <!-- PSU TX to R4 -->
+    <path d="M755,560 H610"/>                                 <!-- R4 to U3 pin 1 -->
+  </g>
+
+  <!-- junctions -->
+  <g fill="#1a6b1a">
+    <circle cx="300" cy="200" r="5"/>
+    <circle cx="250" cy="480" r="5"/>
+    <circle cx="720" cy="200" r="5"/>
+    <circle cx="660" cy="380" r="5"/>
+  </g>
+
+  <!-- U1: XIAO RP2040 -->
+  <g>
+    <rect x="60" y="140" width="150" height="560" fill="#fffbe6" stroke="#8b0000" stroke-width="2"/>
+    <text x="60" y="128" font-size="15" fill="#8b0000" font-weight="bold">U1  Seeed XIAO RP2040</text>
+    <text x="80" y="480" font-size="14" fill="#555" transform="rotate(-90 80 480)">USB-C to PC</text>
+    <g font-size="14" fill="#000" text-anchor="end">
+      <text x="202" y="195">3V3</text>
+      <text x="202" y="275">D6 (GP0, TX)</text>
+      <text x="202" y="475">D7 (GP1, RX)</text>
+      <text x="202" y="655">GND</text>
+    </g>
+  </g>
+
+  <!-- J1: supply UART header -->
+  <g>
+    <rect x="920" y="40" width="150" height="560" fill="#fffbe6" stroke="#8b0000" stroke-width="2"/>
+    <text x="920" y="28" font-size="15" fill="#8b0000" font-weight="bold">J1  PSU UART header</text>
+    <text x="920" y="620" font-size="12" fill="#555">pin order: check on the board</text>
+    <g font-size="14" fill="#000">
+      <text x="928" y="75">3V3 (marked 5V)</text>
+      <text x="928" y="195">RX</text>
+      <text x="928" y="375">GND (= output minus)</text>
+      <text x="928" y="555">TX</text>
+    </g>
+  </g>
+
+  <!-- resistors -->
+  <g fill="#ffffff" stroke="#8b0000" stroke-width="2">
+    <rect x="390" y="191" width="50" height="18"/>   <!-- R1 -->
+    <rect x="241" y="545" width="18" height="50"/>   <!-- R5 -->
+    <rect x="711" y="115" width="18" height="50"/>   <!-- R2 -->
+    <rect x="755" y="551" width="50" height="18"/>   <!-- R4 -->
+  </g>
+  <g font-size="14" fill="#8b0000">
+    <text x="415" y="183" text-anchor="middle">R1 470</text>
+    <text x="415" y="228" text-anchor="middle" font-size="12">(or 2× 1k parallel)</text>
+    <text x="267" y="568">R5</text><text x="267" y="586">4.7k</text>
+    <text x="737" y="138">R2</text><text x="737" y="156">1k</text>
+    <text x="780" y="590" text-anchor="middle">R4 1k</text>
+  </g>
+
+  <!-- U2: PC817 as in the datasheet. 1 A, 2 K left (USB side); 4 C, 3 E right (PSU side) -->
+  <g stroke="#8b0000" stroke-width="2" fill="none">
+    <rect x="490" y="165" width="120" height="150" fill="#fffbe6" fill-opacity="0.6"/>
+    <path d="M490,200 H520 V230"/>
+    <path d="M490,280 H520 V252"/>
+    <path d="M508,230 H532 L520,251 Z" fill="#8b0000"/>
+    <path d="M507,252 H533"/>
+    <path d="M535,235 H547" marker-end="url(#arrow)"/>
+    <path d="M535,247 H547" marker-end="url(#arrow)"/>
+    <path d="M572,218 V262" stroke-width="3"/>
+    <path d="M572,230 L590,214 V200 H610"/>
+    <path d="M572,250 L590,266" marker-end="url(#arrow)"/>
+    <path d="M590,266 V280 H610"/>
+  </g>
+  <circle cx="501" cy="176" r="4" fill="#000"/>
+  <g font-size="12" fill="#000">
+    <text x="494" y="194">1 A</text>
+    <text x="494" y="298">2 K</text>
+    <text x="606" y="194" text-anchor="end">4 C</text>
+    <text x="606" y="298" text-anchor="end">3 E</text>
+  </g>
+  <text x="540" y="155" font-size="15" fill="#8b0000" font-weight="bold" text-anchor="end">U2  PC817B</text>
+  <text x="540" y="335" font-size="12" fill="#555" text-anchor="end">XIAO TX → PSU RX</text>
+
+  <!-- U3: the same part turned 180 degrees. 3 E, 4 C left (USB side); 2 K, 1 A right (PSU side) -->
+  <g stroke="#8b0000" stroke-width="2" fill="none">
+    <rect x="490" y="445" width="120" height="150" fill="#fffbe6" fill-opacity="0.6"/>
+    <path d="M610,480 H580 V508"/>
+    <path d="M610,560 H580 V530"/>
+    <path d="M568,530 H592 L580,509 Z" fill="#8b0000"/>
+    <path d="M567,508 H593"/>
+    <path d="M565,515 H553" marker-end="url(#arrow)"/>
+    <path d="M565,527 H553" marker-end="url(#arrow)"/>
+    <path d="M528,498 V542" stroke-width="3"/>
+    <path d="M528,510 L510,494" marker-end="url(#arrow)"/>
+    <path d="M510,494 V480 H490"/>
+    <path d="M528,530 L510,546 V560 H490"/>
+  </g>
+  <circle cx="599" cy="584" r="4" fill="#000"/>
+  <g font-size="12" fill="#000">
+    <text x="494" y="474">3 E</text>
+    <text x="494" y="578">4 C</text>
+    <text x="606" y="474" text-anchor="end">2 K</text>
+    <text x="606" y="578" text-anchor="end">1 A</text>
+  </g>
+  <text x="540" y="435" font-size="15" fill="#8b0000" font-weight="bold" text-anchor="end">U3  PC817B</text>
+  <text x="540" y="615" font-size="12" fill="#555" text-anchor="end">turned 180°, dot bottom right</text>
+  <text x="560" y="615" font-size="12" fill="#555">PSU TX → XIAO RX</text>
+
+  <!-- notes -->
+  <g font-size="12" fill="#555">
+    <text x="320" y="270">low = LED on</text>
+    <text x="618" y="222">idle 3.3 V</text>
+    <text x="320" y="470">high when PSU TX is high</text>
+    <text x="630" y="550">TX powers the U3 LED</text>
+  </g>
+</svg>

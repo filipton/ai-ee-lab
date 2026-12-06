@@ -6,6 +6,7 @@ KUAIQU / Nice-Power bench PSU control over its TTL UART header
 |---|---|
 | Device | KUAIQU 30 V / 10 A supply from AliExpress, control PCB "BR300-CKXS REV 1.27", firmware `U4.0` |
 | Link | USB-UART adapter (CH340 tested) on the board's GND/RX/TX header (3.3 V logic), 9600 8N1, ASCII frames, no line ending |
+| Bridge | [`bridge/`](bridge/README.md): isolated XIAO RP2040 adapter (USB `1209:000b`) with no GND link to the supply; `info`, `read`, `log` tested |
 | Language | Python 3, needs `pyserial` |
 | Status | Tested on one unit (see Tested) |
 
@@ -134,6 +135,16 @@ Quirks:
   function codes 01 02 03 04 07 08 09 only (decoded from its embedded VIs); it has no OVP/OCP
   control.
 - Replies lag by up to ~3 s while the panel is used; replies are matched by function code.
+- About 1 reply in 1000 stays inside the supply until the next frame arrives (output off, nobody
+  at the panel, two 10-minute runs at 5 readings/s: 3 of 6010 and 8 of 6000 requests). Normal
+  replies complete 26-32 ms after the request is written. Timed byte by byte through the bridge,
+  a held reply starts 2-5 ms after the next request and arrives at the 9600-baud byte rate
+  (1.04 ms per byte), so the supply sends it only when the next frame comes in. Sending the
+  request again releases it, but the repeat's own reply is then held and the stall repeats (13
+  stalls needed 26 resends). After 0.3 s without a reply to a read-only request (02, 04, 06), kq
+  sends the same frame to address 002, which the supply ignores: its bytes release the held reply
+  and nothing new is held (10 min at 5 readings/s: 11 stalls, 11 nudges, each followed by normal
+  replies; `-v` prints them). Other frames are not repeated.
 - After an OVP/OCP trip the panel shows OVP/OCP (flashing, ~0.4 s) and beeps. The trip clears
   only on the panel: OUTPUT pressed while the output is off (with the output live the first
   press switches it off, the second clears). Clearing switches the protection that tripped off.

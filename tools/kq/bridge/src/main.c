@@ -1,0 +1,102 @@
+// USB CDC to UART bridge for the KQ supply's TTL header, on a Seeed XIAO RP2040.
+// UART0: TX on GP0 (pad D6), RX on GP1 (pad D7), always 9600 8N1.
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "hardware/gpio.h"
+#include "hardware/uart.h"
+#include "pico/bootrom.h"
+#include "pico/stdlib.h"
+#include "tusb.h"
+
+#define PSU_UART uart0
+#define PSU_TX_PIN 0
+#define PSU_RX_PIN 1
+// The supply only speaks 9600. Frames at other rates have left its UART deaf until a power
+// cycle, so the rate a host program asks for is ignored, except BOOT_BAUD.
+#define PSU_BAUD 9600
+// Setting the port to this rate (stty -F /dev/ttyACM0 1200) reboots into the USB bootloader.
+#define BOOT_BAUD 1200
+// Lets the SET_LINE_CODING control transfer finish before USB goes away.
+#define BOOT_DELAY_MS 20
+
+// XIAO RP2040 LEDs, active low.
+#define LED_GREEN_PIN 16
+#define LED_RED_PIN 17
+#define LED_BLUE_PIN 25
+#define RX_BLINK_MS 30
+
+// A byte with a framing, parity or break flag is noise: the supply powering down pulls the
+// line low through the optocoupler, which reads as a break.
+#define UART_ERROR_BITS (UART_UARTDR_FE_BITS | UART_UARTDR_PE_BITS | UART_UARTDR_BE_BITS)
+
+static absolute_time_t boot_at;
+static bool boot_requested;
+
+void tud_cdc_line_coding_cb(uint8_t instance, const cdc_line_coding_t *coding) {
+    (void)instance;
+    if (coding->bit_rate == BOOT_BAUD) {
+        boot_requested = true;
+        boot_at = make_timeout_time_ms(BOOT_DELAY_MS);
+    }
+}
+
+static void led_init(uint pin) {
+    gpio_init(pin);
+    gpio_put(pin, 1);
+    gpio_set_dir(pin, GPIO_OUT);
+}
+
+int main(void) {
+    led_init(LED_GREEN_PIN);
+    led_init(LED_RED_PIN);
+    led_init(LED_BLUE_PIN);
+
+    uart_init(PSU_UART, PSU_BAUD);
+    uart_set_format(PSU_UART, 8, 1, UART_PARITY_NONE);
+    gpio_set_function(PSU_TX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(PSU_RX_PIN, GPIO_FUNC_UART);
+    // TX sinks the U2 LED current (about 4 mA), more than the default 4 mA drive keeps low.
+    gpio_set_drive_strength(PSU_TX_PIN, GPIO_DRIVE_STRENGTH_12MA);
+    // The board has an external pull-down on RX (emitter-follower optocoupler output).
+    gpio_disable_pulls(PSU_RX_PIN);
+
+    tusb_init();
+
+    absolute_time_t blue_off = nil_time;
+    while (true) {
+        tud_task();
+        gpio_put(LED_GREEN_PIN, !tud_mounted());
+
+        while (tud_cdc_available() && uart_is_writable(PSU_UART)) {
+            uint8_t byte;
+            tud_cdc_read(&byte, 1);
+            uart_get_hw(PSU_UART)->dr = byte;
+        }
+
+        // Bytes are only forwarded while a program has the port open (DTR set), so it never
+        // reads frames that arrived before it opened the port.
+        bool open = tud_cdc_connected();
+        while (uart_is_readable(PSU_UART)) {
+            uint32_t dr = uart_get_hw(PSU_UART)->dr;
+            if (dr & UART_ERROR_BITS) {
+                continue;
+            }
+            if (open) {
+                tud_cdc_write_char((char)(dr & 0xff));
+            }
+            gpio_put(LED_BLUE_PIN, 0);
+            blue_off = make_timeout_time_ms(RX_BLINK_MS);
+        }
+        if (open) {
+            tud_cdc_write_flush();
+        }
+        if (time_reached(blue_off)) {
+            gpio_put(LED_BLUE_PIN, 1);
+        }
+        if (boot_requested && time_reached(boot_at)) {
+            reset_usb_boot(0, 0);
+        }
+    }
+}
