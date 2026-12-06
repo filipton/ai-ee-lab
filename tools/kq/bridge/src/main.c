@@ -1,5 +1,6 @@
 // USB CDC to UART bridge for the KQ supply's TTL header, on a Seeed XIAO RP2040.
-// UART0: TX on GP0 (pad D6), RX on GP1 (pad D7), always 9600 8N1.
+// UART0: TX on GP0 (pad D6), RX on GP1 (pad D7), always 9600 8N1. Relay driver input on GP26
+// (pad D0).
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,9 +28,63 @@
 #define LED_BLUE_PIN 25
 #define RX_BLINK_MS 30
 
+// Input of a high-level-trigger relay module. At reset and in the bootloader the pad is an input
+// with a pull-down, so the relay is released whenever this firmware is not running.
+#define RELAY_PIN 26
+
 // A byte with a framing, parity or break flag is noise: the supply powering down pulls the
 // line low through the optocoupler, which reads as a break.
 #define UART_ERROR_BITS (UART_UARTDR_FE_BITS | UART_UARTDR_PE_BITS | UART_UARTDR_BE_BITS)
+
+// The supply's UART has locked up until a power cycle on input that is not a frame (other baud
+// rates, binary data, line glitches). Only frames of '<', 11 printable characters and '>' are
+// passed to it; every other byte from the host is dropped.
+#define FRAME_LEN 13
+static uint8_t frame[FRAME_LEN];
+static uint frame_len;
+
+// Adds a host byte; returns true when it completes a frame in `frame`.
+static bool frame_add(uint8_t byte) {
+    if (byte == '<') {
+        frame[0] = byte;
+        frame_len = 1;
+        return false;
+    }
+    if (frame_len == 0) {
+        return false;
+    }
+    if (frame_len == FRAME_LEN - 1) {
+        frame_len = 0;
+        frame[FRAME_LEN - 1] = byte;
+        return byte == '>';
+    }
+    if (byte < 0x21 || byte > 0x7e || byte == '>') {
+        frame_len = 0;
+        return false;
+    }
+    frame[frame_len++] = byte;
+    return false;
+}
+
+// Frames '<!r' + level + 8 characters + '>' are for the bridge and never reach the supply.
+// Level '1' energizes the relay, '0' releases it, any other character only reads it. The reply is
+// the same frame with the level read back from the pad. Other '<!' frames are dropped.
+// kq sends '<!r?00000002>': the lowercase function and address 002 make a supply that gets the
+// frame through a plain adapter ignore it.
+static void bridge_command(void) {
+    if (frame[2] != 'r') {
+        return;
+    }
+    if (frame[3] == '0' || frame[3] == '1') {
+        gpio_put(RELAY_PIN, frame[3] == '1');
+        // The pad input passes a two-stage synchronizer before gpio_get sees the new level.
+        busy_wait_us_32(1);
+    }
+    frame[3] = gpio_get(RELAY_PIN) ? '1' : '0';
+    if (tud_cdc_connected()) {
+        tud_cdc_write(frame, FRAME_LEN);
+    }
+}
 
 static absolute_time_t boot_at;
 static bool boot_requested;
@@ -52,6 +107,8 @@ int main(void) {
     led_init(LED_GREEN_PIN);
     led_init(LED_RED_PIN);
     led_init(LED_BLUE_PIN);
+    gpio_init(RELAY_PIN);
+    gpio_set_dir(RELAY_PIN, GPIO_OUT);
 
     uart_init(PSU_UART, PSU_BAUD);
     uart_set_format(PSU_UART, 8, 1, UART_PARITY_NONE);
@@ -69,10 +126,18 @@ int main(void) {
         tud_task();
         gpio_put(LED_GREEN_PIN, !tud_mounted());
 
-        while (tud_cdc_available() && uart_is_writable(PSU_UART)) {
+        while (tud_cdc_available()) {
             uint8_t byte;
             tud_cdc_read(&byte, 1);
-            uart_get_hw(PSU_UART)->dr = byte;
+            if (!frame_add(byte)) {
+                continue;
+            }
+            if (frame[1] == '!') {
+                bridge_command();
+            } else {
+                // Blocks only while two earlier frames still fill the 32-byte TX FIFO.
+                uart_write_blocking(PSU_UART, frame, FRAME_LEN);
+            }
         }
 
         // Bytes are only forwarded while a program has the port open (DTR set), so it never

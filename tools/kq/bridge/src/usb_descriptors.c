@@ -3,9 +3,10 @@
 #include "pico/unique_id.h"
 #include "tusb.h"
 
-// pid.codes test PID: for private devices that are not sold. kq looks for this ID.
-#define USB_VID 0x1209
-#define USB_PID 0x000b
+// Private IDs: VID aee1 is not in the USB ID database (usb.ids), so lsusb shows this device's own
+// strings. For this lab only, not for a product. kq looks for this ID.
+#define USB_VID 0xAEE1
+#define USB_PID 0x0001
 
 static const tusb_desc_device_t device_descriptor = {
     .bLength = sizeof(tusb_desc_device_t),

@@ -6,9 +6,10 @@ firmware, plus two PC817 optocouplers. The XIAO's USB-C port becomes the supply'
 | | |
 |---|---|
 | Board | Seeed XIAO RP2040 |
-| USB | CDC ACM, `1209:000b` (pid.codes test PID), product "KQ UART Bridge", serial = RP2040 unique ID |
+| USB | CDC ACM, `aee1:0001` (private VID, not in usb.ids), product "KQ UART Bridge", serial = RP2040 unique ID |
 | UART | UART0, TX on GP0 (pad D6), RX on GP1 (pad D7), fixed 9600 8N1 |
-| Status | Tested on one supply: `info`, `read`, `log` (see Tested) |
+| Relay | GP26 (pad D0), input of a relay module that switches the supply's mains (optional) |
+| Status | Tested on one supply: `info`, `read`, `log`; relay pin without a relay (see Tested) |
 
 Why this exists:
 - **Backfeed:** a plain adapter's idle-high TX powers the supply's MCU through its RX pin. With
@@ -34,6 +35,14 @@ R, or hold B while plugging it in. Then run `picotool load -x build/kq_bridge.uf
 Behavior:
 - The UART always runs at 9600 8N1, whatever rate the host program asks for: the supply's UART
   has locked up after frames at other rates.
+- Only frames reach the supply: `<`, 11 printable characters (`!` to `~`, not `>`), `>`. Every
+  other byte from the host is dropped, because the supply's UART has locked up until a power
+  cycle on other input.
+- Frames that start with `<!` are for the bridge and never reach the supply. `<!r1xxxxxxxx>`
+  drives D0 high (relay energized), `<!r0xxxxxxxx>` low, `<!r` with any other character only
+  reads it. The reply is the same frame with that character replaced by the level read back from
+  the pad (`0` or `1`). Other `<!` frames are dropped. kq pads with `00000002`: through a plain
+  adapter the supply ignores such a frame (lowercase function, address 002).
 - Setting the port to 1200 baud reboots the XIAO into its USB bootloader (`RPI-RP2`).
 - Bytes from the supply reach the host only while a program has the port open (DTR set), so
   `kq` never reads stale frames.
@@ -47,6 +56,26 @@ Behavior:
 ![schematic](schematic.svg)
 
 `schematic.svg` is drawn by hand. The optocoupler symbols show the real pin numbers.
+
+## Relay (optional)
+
+A relay module on D0 lets `kq power --via relay` switch the supply's mains (and so clear a trip)
+without a smart plug. Use a 1-channel 5 V module with high-level trigger (or an H/L jumper set to
+H), transistor driver and flyback diode, contacts rated 10 A 250 VAC (e.g. SRD-05VDC-SL-C).
+Low-level-trigger modules often do not switch fully off from a 3.3 V high.
+
+| Module | XIAO |
+|---|---|
+| VCC | 5V (USB power, coil about 70-90 mA) |
+| GND | GND |
+| IN | D0 |
+
+Switch the supply's mains through the NC (normally closed) contact: relay released = supply
+powered. D0 is an input with a pull-down whenever the firmware is not running (reset, bootloader,
+USB unplugged, PC off), so the supply then runs normally. A reflash releases the relay.
+
+The contacts and their wiring carry mains: keep them away from the XIAO, the optocouplers and the
+USB side, and unplug the supply before working on them. The relay is not in `schematic.svg`.
 
 ## Parts
 
@@ -123,7 +152,7 @@ On the BR300-CKXS unit in `../README.md`, with the circuit above on a XIAO RP204
 nobody at the panel:
 
 - Firmware builds with Pico SDK 2.3.1 and arm-none-eabi-gcc 16.2, with no warnings under
-  `-Wall -Wextra -Werror`. It enumerates as `1209:000b`, and `kq -j find` lists it.
+  `-Wall -Wextra -Werror`. It enumerates as `aee1:0001`, and `kq -j find` lists it.
 - `stty -F /dev/ttyACM0 1200` reboots into `RPI-RP2`; `picotool load -x` then flashes it.
 - `kq info` (firmware `U4.0`), `kq read`, `kq log`. 10 minutes of `kq log -i 0.2` (6001
   replies) with no gaps: the 11 replies the supply held back (see `../README.md`, Notes) were each
@@ -137,5 +166,10 @@ nobody at the panel:
     one run) and from then on answered one frame late.
 - Backfeed: with USB connected and the supply switched off, its MCU goes fully off (checked by
   the user on the panel).
-- Not tested yet: output voltage against a multimeter with the bridge connected, readings with
-  the output on, unplugging USB during a log.
+- Frame filter: reflashing over 1200 baud with the supply on, then AT commands, every byte value
+  but `<`, and malformed frames sent to the port; the supply answered `info` and `read` after
+  each. Not tested: whether the same input locks up the supply without the filter.
+- Relay pin, no module fitted: `<!r1...>` and `<!r0...>` are answered with D0 read back as 1 and
+  0, the level holds between kq runs, `<!x...>` gets no reply, and the supply keeps answering.
+- Not tested yet: switching a relay module, output voltage against a multimeter with the bridge
+  connected, readings with the output on, unplugging USB during a log.
