@@ -6,7 +6,7 @@ current = 0.05   # A limit
 settle = 1.0     # s after each step
 
 [[step]]
-run = "psu set --voltage 0 --current {current} --yes"
+run = "psu set --voltage 0 --current {current}"
 
 [[step]]
 run = "psu output on --yes"

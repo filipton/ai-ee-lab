@@ -22,7 +22,7 @@ cd ~/projects/ai-ee-lab && ./install.sh kq
 kq find                          # is a USB-UART adapter visible?
 kq info                          # firmware, port
 kq read                          # voltage, current, power, mode, status
-kq set -V 5 -I 0.5 --yes         # setpoints; the output stays as it was
+kq set -V 5 -I 0.5               # setpoints; the output stays as it was
 kq output on --yes               # output on
 kq output off
 kq log -d 10m -i 1 -o out.csv    # log for 10 minutes
@@ -85,20 +85,26 @@ The firmware keeps the OUTPUT flag (the button light) apart from the power stage
 
 | Frame | OUTPUT flag | Power stage |
 |---|---|---|
-| `07` | on | on, only if the flag was off |
+| `07` | on | on 0.75-1.15 s later, only if the flag was off |
 | `08` | off | off, only if the flag was on |
 | `H` | on | unchanged |
-| `01` set voltage | unchanged | on at once (stores the voltage) |
-| `03` set current | unchanged | on after ~2 s (stores the limit) |
+| `01` set voltage | unchanged | on ~1.3 s later (stores the voltage) |
+| `03` set current | unchanged | on 1.0-1.15 s later (stores the limit) |
 | `;` (any data) | unchanged | forced to ~0.47 V, also after `07` |
 
-- With the output off, `01` put the new voltage on the output within one meter reading, `03`
-  after ~2 s. `08` alone then changes nothing (flag already off); `H` + `08` switches the stage off
-  with no pulse, from the normal on state too.
-- `03` + `H` + `08` within ~0.15 s: the output never rose (the delayed enable is cancelled).
-  `01` + `H` + `08` (frames ~0.15 s apart): the output reached 1.3-1.9 V on its way to 2-3 V
-  before switching off; the voltage was stored. Frames written back to back are dropped by the
-  supply; ~30 ms after the previous reply works.
+- Every enable is delayed. Measured with the scope on the output (ch1, 1 MΩ, 0.25 V rising
+  trigger), sending `H` + `08` a set time after the frame, output off and drained before each
+  run: after `07` the output rose when `H` + `08` came 1.15 s after it or later, not at 0.75 s
+  or earlier; after `01` 1.35-1.45 s or later, not at 1.25 s or earlier (6 runs at 0.3 s);
+  after `03` 1.15 s or later, not at 1.0 s or earlier. Once enabled, the output rose to 1 V in
+  ~15 ms and 2 V in ~60 ms.
+- `H` + `08` before the enable cancels it: no rise, and the set value is stored. `08` alone
+  changes nothing while the flag is off; `H` + `08` switches the stage off from the normal on
+  state too. Frames written back to back are dropped by the supply; ~30 ms after the previous
+  reply works.
+- A meter-based harness once saw `01` + `H` + `08` (frames ~0.15 s apart) reach 1.3-1.9 V. The
+  scope did not reproduce it with the same lead-in (output on 2.2 s, `07` + `08`, then the
+  frames), so it is taken as an artifact of that harness's meter timing.
 - `09` with digits 0, 3-9 before `01`, `01` with address `001`, and first characters `1`, `C`,
   `A` behave like plain `01`. No other function character (`!` to `~`, data `002000000`;
   `: L G 5 Q R M` left out, see the factory code table) stores a voltage or drives the stage;
@@ -109,8 +115,9 @@ The firmware keeps the OUTPUT flag (the button light) apart from the power stage
   measured (only its acks), so whether that frame caused it is not known. A cycle with 30 s off
   did not change it.
 
-kq follows this: `output off` sends `H` + `08`; `set` with the output off ends with `H` + `08`,
-so a current-only set never reaches the output and a voltage set is on it for ~0.1 s (`--yes`).
+kq follows this: `output off` sends `H` + `08`; `set` with the output off ends with `H` + `08`
+~0.15 s after the set frame, so nothing reaches the output (scope: no trigger at 0.25 V in four
+runs of `kq set -V 2..3`, one with `-I`).
 
 ### Output decay
 
@@ -228,9 +235,10 @@ Quirks:
 
 ## Safety
 
-- `output on`, `set -V`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and every
-  non-read `raw` frame need `--yes`. `set -V` needs it because the new voltage is on the output
-  for ~0.1 s even with the output off (OUTPUT flag and power stage).
+- `output on`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and every non-read
+  `raw` frame need `--yes`. `set` with the output off relies on `H` + `08` arriving within the
+  ~1 s enable delay (OUTPUT flag and power stage); a hung USB link between the frames would let
+  the output come on.
 - `ovp`/`ocp` with a threshold below the present output or current trip at once; an OVP trip
   can set the voltage setpoint to 0.
 - `lock-buttons` cannot be undone over serial: power-cycle the supply.
@@ -251,8 +259,8 @@ program" when every scanned port is in use (2026-12-06).
 On the unit above with a CH340 adapter, no load except a multimeter and a 0.1 A short.
 
 With `kq`: `find`, `info`, `read`, `set -V -I --yes` (acks; output measured 2026-12-06, see
-OUTPUT flag and power stage), `set -I` / `set -V --yes` with the output off (meter: no rise /
-no reading above 0.05 V; the voltage was stored), `output off` with `H` + `08`, `panel lock/unlock`, `log` (CSV, JSON, Ctrl+C summary), `sniff`, `raw` (read frames,
+OUTPUT flag and power stage), `set -I` / `set -V` with the output off (meter: no rise; scope: no
+trigger at 0.25 V; the voltage was stored), `output off` with `H` + `08`, `panel lock/unlock`, `log` (CSV, JSON, Ctrl+C summary), `sniff`, `raw` (read frames,
 `--yes` refusal), missing port error.
 
 Also with `kq`: `output on/off` (multimeter: 0 V when off), an output stage forced on with

@@ -9,7 +9,7 @@ Examples
   kq find                          list USB-serial adapters
   kq info                          firmware and port
   kq read                          voltage, current, power, mode, inferred output status
-  kq set -V 5 -I 0.5 --yes         set voltage and current limit
+  kq set -V 5 -I 0.5               set voltage and current limit (output off)
   kq output on --yes               switch the output on
   kq log -d 10m -i 1 -o out.csv    log readings for 10 minutes
   kq relay                         state of the relay on the KQ bridge's D0 pad
@@ -459,15 +459,12 @@ def cmd_read(dev, args):
 def cmd_set(dev, args):
     if args.voltage is None and args.current is None:
         raise ToolError("give -V/--voltage and/or -I/--current")
-    # A set frame drives the power stage whatever the OUTPUT flag says (tools/kq/README.md,
-    # Set frames drive the output). With the output off, H + 08 switches the stage off again:
-    # in time to cancel the delayed enable of 03, about 0.1 s after 01 has put the new voltage out.
+    # A set frame enables the power stage whatever the OUTPUT flag says, 1.0-1.3 s after the frame
+    # (tools/kq/README.md, OUTPUT flag and power stage). With the output off, H + 08 ~0.15 s after
+    # it cancels that enable: nothing reaches the output.
     was_on = read_value(dev, settle=True)["status"] in ("on", "cc")
     if was_on and not args.yes:
         raise ToolError("output is on: changing it needs --yes")
-    if args.voltage is not None and not args.yes:
-        raise ToolError("setting the voltage needs --yes: with the output off it is on the output for "
-                        "about 0.1 s before kq switches it off again (a current-only set is not)")
     out = {}
     dev.query(F_PANEL, "100000000")          # remote mode: set commands are accepted in it
     try:
@@ -634,7 +631,7 @@ EXAMPLES = {
     "find": ["kq find", "kq -j find"],
     "info": ["kq info", "kq -j info"],
     "read": ["kq read", "kq -j read"],
-    "set": ["kq set -V 5 --yes", "kq set -V 12 -I 1.5 --yes", "kq set -I 100mA",
+    "set": ["kq set -V 5", "kq set -V 12 -I 1.5", "kq set -I 100mA",
             "kq -j set -V 3.3 -I 0.2 --yes"],
     "output": ["kq output on --yes", "kq output off", "kq -j output off"],
     "panel": ["kq panel lock", "kq panel unlock"],
@@ -671,8 +668,8 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
 
 ## Workflows
   "what is the PSU doing?"           kq -j read
-  "set 5 V, 0.5 A limit"             kq -j set -V 5 -I 0.5 --yes   (-V: ~0.1 s on the output, see Gotchas)
-  "change the current limit"         kq -j set -I 0.2   (no --yes while the output is off)
+  "set 5 V, 0.5 A limit"             kq -j set -V 5 -I 0.5   (output stays off; --yes if it is on)
+  "change the current limit"         kq -j set -I 0.2
   "turn the output on/off"           kq -j output on --yes / kq -j output off
   "log the load for 10 min"          kq log -d 10m -i 1 -o f.csv -q
   "did the protection trip?"         kq -j read -> status "trip"
@@ -703,11 +700,11 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
     supply comes back with the output off and its stored setpoints (4.3 V instead of the 1 V
     set over serial): serial 'set' values are not kept.
   - The OUTPUT flag (button light, what 07/08 switch) and the power stage are separate. A set
-    frame drives the stage whatever the flag says: 01 at once, 03 after ~2 s. 08 acts only when
-    the flag is on; H sets the flag without touching the stage. So 'output off' sends H + 08,
-    and 'set' with the output off ends with H + 08: a current-only set never reaches the output,
-    a voltage set is on it for ~0.1 s (hence --yes). The voltage reading follows the setpoint,
-    not the terminals. Seen after an M frame had been sent; never measured before it.
+    frame enables the stage whatever the flag says. Every enable (07, 01, 03) comes 0.75-1.3 s
+    after the frame (scope on the output). 08 acts only when the flag is on; H sets the flag
+    without touching the stage, and H + 08 before the enable cancels it. So 'output off' sends
+    H + 08, and 'set' with the output off ends with H + 08 ~0.15 s after the set frame: no
+    voltage reaches the output. The voltage reading follows the setpoint, not the terminals.
   - The output caps drain through the supply's bleed and the load only: 1 V to 0.15 V in ~7.5 s
     with a multimeter as load, the same after 'output off' and after a 0 V setpoint.
   - An OCP trip made with M100000000 while the output was on read as status "off" (voltage
@@ -733,7 +730,7 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
     The isolated bridge in tools/kq/bridge (USB aee1:0001) has no GND link to the supply.
 
 ## Safety (do not skip)
-  - output on, set -V, set while the output is on, raw non-read frames and lock-buttons need --yes;
+  - output on, set while the output is on, raw non-read frames and lock-buttons need --yes;
     only use them when the user asked for that action.
   - lock-buttons blocks OUTPUT/OVP/OCP buttons until a power cycle (no unlock command known).
   - relay 0/1 need --yes: they cut or restore mains to the supply and whatever is on its
@@ -784,12 +781,12 @@ USB-UART adapter on the supply's TTL header.
 Most common:
 ```
 {prog} -j read
-{prog} -j set -V 5 -I 0.5 --yes
+{prog} -j set -V 5 -I 0.5
 {prog} -j output off
 {prog} -j log -d 10m -i 1 -q -o f.csv
 ```
 
-Safety: `output on`, `set -V`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and non-read
+Safety: `output on`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and non-read
 `raw` frames and `relay 0/1` need `--yes`; use them only when the user asked for that action. Never send undocumented
 letter codes: some change the real output voltage or the OVP/OCP state.
 README: {os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")}
@@ -875,7 +872,7 @@ def build_parser():
     s.add_argument("-V", "--voltage", type=si, help="voltage setpoint, e.g. 5, 3.3, 500mV")
     s.add_argument("-I", "--current", type=si, help="current limit, e.g. 1.5, 100mA")
     s.add_argument("--keep-remote", action="store_true", help="leave the panel locked afterwards")
-    s.add_argument("--yes", action="store_true", help="required with -V (on the output ~0.1 s) and while the output is on")
+    s.add_argument("--yes", action="store_true", help="required while the output is on")
     s = sp("output", "switch the output on or off")
     s.add_argument("state", choices=["on", "off"])
     s.add_argument("--yes", action="store_true", help="required for 'on'")
