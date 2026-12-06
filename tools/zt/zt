@@ -690,8 +690,16 @@ def cmd_meas(m, args):
     m.ensure("scope", not args.no_switch)
     out = {}
     lines = []
-    for i, ch in enumerate(channels_arg(args.ch)):
-        d = scope_meas(m, ch, args.rec, fresh=(i == 0))
+    # the meter has no measurement for a channel that is off: null instead of an error
+    sett = scope_settings(m) if args.ch == "all" else {}
+    fresh = True
+    for ch in channels_arg(args.ch):
+        if args.ch == "all" and not sett.get(f"ch{ch}_on"):
+            out[f"ch{ch}"] = None
+            lines.append(f"CH{ch}: off")
+            continue
+        d = scope_meas(m, ch, args.rec, fresh=fresh)
+        fresh = False
         out[f"ch{ch}"] = d
         lines.append(meas_text(ch, d))
     emit(args, {"time": now_iso(), **out}, "\n".join(lines))
@@ -975,8 +983,12 @@ def cmd_record(m, args):
 
 
 def cmd_scope(m, args):
-    m.ensure("scope", not args.no_switch)
     a = args.action
+    given = [d for d in args.setting_dests if getattr(args, d) is not None]
+    if given and a != "set":
+        raise ZtError(f"--{given[0].replace('_', '-')} is a setting: send it with 'zt scope set', then "
+                      f"'zt scope {a}'")
+    m.ensure("scope", not args.no_switch)
     if a in ("run", "stop", "single", "force", "auto"):
         m.must({"run": "RUN", "stop": "STOP", "single": "SING", "force": "TFOR",
                 "auto": "AUToscale"}[a])
@@ -1648,6 +1660,9 @@ def bode_data(m):
 
 def cmd_bode(m, args):
     m.ensure("scope", not args.no_switch)
+    if args.action in ("open", "run") and not scope_settings(m).get("ch2_on"):
+        # BODE:ACT OPEN answers only "Settings conflict" then (firmware 0.23.18)
+        raise ZtError("the Bode panel needs CH2 on: zt scope set --on2 on")
     if args.action == "run":
         if not args.yes:
             raise ZtError("a Bode sweep drives the generator output into your circuit; needs --yes")
@@ -2022,7 +2037,7 @@ Always add -j for JSON. One JSON object per line; errors are {"error": "..."} wi
   Values are SI: V, A, Ohm, F, degC. Current needs the probes in the current jacks (ask the user).
 
 ## Oscilloscope
-  zt -j meas                 # per channel: freq_hz vpp rms mean min max duty_pct ... (null = n/a)
+  zt -j meas                 # per channel: freq_hz vpp rms mean min max duty_pct ... (null = n/a; a channel that is off is null)
   zt -j scope settings       # tdiv, trigger, mdep, ch1_*/ch2_* (vdiv, coup, probe, on)
   zt scope set --tdiv 1ms --vdiv1 1 --trig-level 1.5     # SI suffixes ok: 500mV, 10us, 16k
   zt -j wave -o cap.csv      # waveform to CSV (t_s, ch1_v, ch2_v); JSON has the per-channel summary
@@ -2082,6 +2097,7 @@ Always add -j for JSON. One JSON object per line; errors are {"error": "..."} wi
   - fft needs the FFT view enabled on the meter.
   - Menu rows of the other screen answer "unavailable" (DMM rows need the DMM screen); Bode
     setup rows need the Bode panel open (zt menu bode opens it, zt bode exit closes it).
+  - The Bode panel needs CH2 on (zt scope set --on2 on); with it off it does not open.
   - zt key MODE switches screens and reconnects USB.
 
 ## Safety (do not skip)
@@ -2248,7 +2264,7 @@ def build_parser():
     s.add_argument("-q", "--quiet", action="store_true", help="no per-reading output")
 
     s = sp("meas", "scope measurements (frequency, Vpp, RMS, mean, duty ...)")
-    s.add_argument("-c", "--ch", default="all", help="1, 2 or 1,2 (default both)")
+    s.add_argument("-c", "--ch", default="all", help="1, 2 or 1,2 (default: the channels that are on; one that is off is null)")
     s.add_argument("--rec", action="store_true", help="measure the whole record, not the screen window")
 
     s = sp("meas-log", "log scope measurements over time")
@@ -2323,6 +2339,7 @@ def build_parser():
     s.add_argument("--interleave", choices=["ON", "OFF", "AUTO"], help="CH1 interleave (double rate)")
     for ch in (1, 2):
         s.add_argument(f"--bwl{ch}", type=lambda x: x.lower() in ("1", "on", "true"), metavar="on|off", help=f"CH{ch} bandwidth limit")
+    s.set_defaults(setting_dests=[x.dest for x in s._actions if x.option_strings and x.dest != "help"])
 
     s = sp("fft", "spectrum shown by the scope's FFT view")
     s.add_argument("-o", "--output", help="CSV file")

@@ -74,7 +74,7 @@ The meter produces about 3 readings per second; `log` records each new reading o
 
 | Command | What it does |
 |---|---|
-| `zt meas [-c 1\|2\|1,2] [--rec]` | Measurements per channel (screen window, or the whole record with `--rec`) |
+| `zt meas [-c 1\|2\|1,2] [--rec]` | Measurements per channel (screen window, or the whole record with `--rec`); without `-c` a channel that is off is `null` |
 | `zt meas-log -d 1h -i 5 -o m.csv` | Log measurements; `--field vpp` picks the summary field |
 | `zt wave -o cap.csv` | Waveform of the enabled channels, 4000 points (decimated) |
 | `zt wave --full` | Every sample of the record |
@@ -91,7 +91,7 @@ The meter produces about 3 readings per second; `log` records each new reading o
 | `zt decode [--proto UART] [--set UART:BAUD=9600] [--data] [-o dec.csv] [--save]` | Protocol decoder: protocol, settings (`DEC:<KEY> <VALUE>`), decoded events, CSV saved on the meter |
 | `zt counter [-c 1\|2]` | Hardware frequency counter and its quality |
 | `zt action savecsv\|saveraw\|centerchannels\|resetpan\|triggermidpoint\|armsingle` | Analyze actions; `savecsv`/`saveraw` store the capture in `CAPTURES/` |
-| `zt bode status\|open\|run\|stop\|data\|save\|exit` | Bode sweep; `run --yes --wait 5m -o bode.csv`; setup rows with `zt menu bode` |
+| `zt bode status\|open\|run\|stop\|data\|save\|exit` | Bode sweep; `run --yes --wait 5m -o bode.csv`; setup rows with `zt menu bode`. The Bode panel needs CH2 on: with it off `BODE:ACT OPEN` answers `-221 Settings conflict` |
 
 `zt scope set` options: `--tdiv 1ms`, `--toffs 2ms`, `--on1 on|off`, `--vdiv1 500mV`,
 `--offs1 0.2`, `--coup1 DC|AC|GND`, `--probe1 10` (same with `2` for CH2),
