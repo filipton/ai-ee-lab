@@ -1,0 +1,332 @@
+# lab: the bench as components (design)
+
+Status: design, nothing implemented yet. Decisions taken are under Decisions.
+
+## Goal
+
+One file describes the bench: which components exist, how each is reached, and what is wired to
+what. From it, `lab`:
+
+- tells an agent what the bench has, what is connected right now and what is missing;
+- runs a tool against the right device (two scopes, two supplies);
+- switches mains, resets or updates a component by following the wiring;
+- warns about ground links, mains and live outputs before something is energized.
+
+Each tool keeps working on its own, without the file (auto-detect, flags, env). `lab` adds the
+bench knowledge on top. Someone with other hardware writes their own file from the same component
+types.
+
+## Concepts
+
+**Component type** (`components/<type>.toml`, in git): what a kind of thing is. Its ports, how
+to recognize it on USB, which tool drives it, how it is updated, which of its grounds are tied
+together. Written once per kind of hardware, reused by everyone who owns one.
+
+**Component** (`lab.toml`, per bench): one physical thing on this bench. Type, name, and what
+tells it apart from others of the same type (USB serial, Home Assistant entity).
+
+**Port**: a named input or output of a component: `psu.mains` (mains input), `psu.out` (the DC
+output), `psu.ttl` (UART header), `bridge1.usb`, `meter.ch1`. A port has a kind (`mains`,
+`dc`, `uart-ttl`, `usb`, `probe`, `relay-contact` ...), a direction (in, out or both) and a
+ground domain (below).
+
+**Action**: something a component does, declared in its type: `on`, `off`, `read`, `update`.
+An action runs a tool command (`kq -p {port} relay 1`) or a driver built into `lab` (the Home
+Assistant REST call). A component needs no tool of its own.
+
+**Wire**: a link between two ports. Wires in `lab.toml` are permanent (soldered, screwed, plugged
+in for good). Temporary wires (a probe clipped on for this session) go into a state file through
+`lab wire add` and are cleared with `lab wire clear`, so an agent knows what is clipped on now.
+
+**Ground domain**: a set of points at the same potential. A type declares which of its ports
+share a ground and which are isolated (the bridge's USB side and supply side are two domains; the
+ZT-703S ties probe COM to USB ground while USB is plugged in). Wires join domains. `lab check`
+then finds links nobody intended, such as the supply's output minus reaching PC ground through a
+meter on USB.
+
+## Example: this bench
+
+```toml
+# lab.toml
+[psu]
+type = "kuaiqu-psu"
+note = "BR300-CKXS, firmware U4.0"
+
+[bridge1]
+type = "kq-bridge"
+serial = "4150324E30363318"
+
+[plug3]
+type = "ha-switch"
+url = "${HA_URL}"                # from .env or the environment
+token = "${HA_TOKEN}"
+entity = "switch.plug3"          # a literal value
+
+[meter]
+type = "zt703s"
+serial = "0048001E3033511239313831"
+
+[[wire]]
+from = "plug3.out"
+to = "bridge1.relay.in"          # relay not fitted yet: then plug3.out -> psu.mains
+
+[[wire]]
+from = "bridge1.relay.nc"
+to = "psu.mains"
+
+[[wire]]
+from = "bridge1.uart"
+to = "psu.ttl"
+```
+
+```toml
+# components/kq-bridge.toml
+name = "KQ UART Bridge (XIAO RP2040, 2x PC817)"
+usb = [{ vid = 0xaee1, pid = 0x0001 }]
+tool = "kq"                      # the tool that talks through it
+
+[ports.usb]
+kind = "usb"
+ground = "host"
+
+[ports.uart]
+kind = "uart-ttl"
+ground = "target"                # optocoupled: a separate domain from "host"
+
+[ports."relay.in"]
+kind = "mains"
+dir = "in"
+
+[ports."relay.nc"]
+kind = "mains"
+dir = "out"                      # closed while the relay is released
+
+[actions]
+off = "kq -p {port} relay 1"     # energize: NC opens, downstream loses mains
+on = "kq -p {port} relay 0"
+state = "kq -j -p {port} relay"
+
+[update]
+method = "rp2040-uf2"            # 1200-baud reboot, then picotool load
+source = "tools/kq/bridge"
+```
+
+```toml
+# components/ha-switch.toml: no tool, lab's built-in Home Assistant driver
+name = "Home Assistant switch (smart plug)"
+driver = "homeassistant"
+settings = ["url", "token", "entity"]
+
+[ports.out]
+kind = "mains"
+dir = "out"
+
+[actions]
+on = "builtin"
+off = "builtin"
+state = "builtin"                # state, and power in W when sensor.<name>_power exists
+```
+
+```toml
+# components/zt703s.toml (excerpt)
+usb = [{ vid = 0x0483, pid = 0x572a, manufacturer = "OpenOSC" }]
+tool = "zt"
+ground_ties = [["usb", "probe"]]     # while USB is plugged in
+
+[ports.ch1]
+kind = "probe"
+ground = "probe"
+
+[update]
+method = "openosc-usb"           # MMEM:UPL, SYST:REC:INST
+```
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `lab status` | Every component: connected, disconnected, or not detectable (passive, network); for things behind another (the supply behind the bridge) whether they answer. `-j` for agents |
+| `lab detect` | Scans USB, matches devices to types, lists unknown ones; `--write` adds them to `lab.toml` |
+| `lab show [NAME]` | The wiring for agents: components, ports, wires (permanent and temporary) and ground domains as text or JSON. Answers "what is wired to `psu.out`?" and "how does mains reach `psu`?" |
+| `lab check` | Validates the file; reports ground links across intended isolation, mains ports, outputs with something wired to them |
+| `lab run NAME ARGS...` | Runs the component's tool against that device: `lab run psu read` -> `kq -p /dev/ttyACM0 read` |
+| `lab power NAME on\|off\|cycle --yes` | Follows `NAME.mains` upstream to the nearest switch (relay, then plug) and uses it |
+| `lab update NAME [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has) |
+| `lab wire add A B` / `lab wire clear` | Temporary wires for this session |
+| `lab install` | Builds tools that need it, links them, adds a command per component (below), writes a bench skill (components, wiring, what is connected, which commands to use) |
+
+`lab status` is the first thing an agent runs. Example:
+
+```json
+{"components": [
+  {"name": "bridge1", "type": "kq-bridge", "state": "connected", "port": "/dev/ttyACM0"},
+  {"name": "psu", "type": "kuaiqu-psu", "state": "connected", "via": "bridge1", "firmware": "U4.0"},
+  {"name": "meter", "type": "zt703s", "state": "disconnected",
+   "hint": "not on USB: plugged in and switched on? (it may be recording on its own: zt rec)"},
+  {"name": "plug3", "type": "ha-switch", "state": "on", "power_w": 1.0}
+]}
+```
+
+## Identity: which device is which
+
+A bench file never stores `/dev/ttyACM0`: Linux hands out those names in plug-in order, so after a
+replug `ttyACM0` can be another device. A component is found by what identifies it, looked up
+again on every command (listing USB devices takes milliseconds):
+
+| How | Example | Used for |
+|---|---|---|
+| USB serial number | bridge `4150324E30363318` (RP2040 unique ID), ZT-703S `0048001E3033511239313831` | devices that report one |
+| USB port path | `1-9.2` (that socket on that hub) | adapters without a serial (a CH340 reports none); stays right only while it stays in that socket |
+| Wiring | `psu.ttl` wired to `bridge1.uart` | things with no USB of their own: the supply is whatever is wired to that bridge |
+
+`lab` passes tools the stable path (`/dev/serial/by-id/usb-ai-ee-lab_KQ_UART_Bridge_4150324E30363318-if00`)
+or the serial (`zt --serial ...`), never a `ttyACM` name it found earlier.
+
+Every KQ bridge already has a unique USB serial: the firmware uses the RP2040's factory unique ID,
+so a second bridge built from the same firmware is told apart with no setup. Names such as `psu1`
+live only in the bench file, mapped to that serial.
+
+The rule, per component:
+
+- It reports a serial of its own (USB serial, or `*IDN?`): found by that serial.
+- It has none (the KQ supply: its protocol has no serial query, only firmware `U4.0`): found
+  through what it is permanently wired to. `psu1` is the supply on the bridge with serial
+  `4150324E30363318`; built into the supply's case, the bridge serial names the supply.
+- It reports one and sits behind an adapter that has one too: the adapter's serial finds the
+  port, the device's serial confirms what is on it. A mismatch (the adapter was moved to another
+  device) makes `lab status` report `mismatch`, and `lab run` refuses that component.
+
+A type says which applies: `identify = "usb-serial" | "reported-serial" | "wiring"`.
+
+After opening, `lab` checks that the device answers as the type expects: `*IDN?` reports the same
+serial as USB for the ZT-703S; a supply answers the firmware query (`U4.0`). The supply has no
+serial number of its own, so moving the bridge to another supply is a change to the bench file.
+
+Two identical serial-less adapters (two CH340s) are told apart only by socket; `lab check` says so,
+and `lab status` reports a component as ambiguous rather than guessing.
+
+`lab status` records each device's USB bus and device number (`/sys/bus/usb/devices/*/devnum`).
+The number goes up on every enumeration, so the next `status` can report "replugged or reset since
+the last check" (a meter that was unplugged to record on its own, a bridge that was reflashed).
+
+## Common interface
+
+Every component answers the same questions in the same JSON, whether a tool or a driver inside
+`lab` stands behind it. Two layers:
+
+**Every component** (a tool command, or a built-in driver for things like `ha-switch`):
+
+| Action | JSON |
+|---|---|
+| `identify` | `{"model", "serial", "firmware", "port", "via"}`; `null` where the device has none (the KQ supply: `serial` null, `via` "bridge1") |
+| `status` | `{"state": "connected" \| "disconnected" \| "off" \| "mismatch" \| "ambiguous", "detail"}` |
+| `update` | only where the type declares an update method |
+
+For tools this is `<tool> -j info`, with those field names. Today they differ: `kq info` gives
+`port`, `firmware`, `baud` (no `serial`, `model`), `zt info` has the model only inside
+`capabilities`. The fields get added to docs/CONVENTIONS.md and to each tool; extra fields stay.
+
+**Roles**, declared by the type, each with fixed action names and JSON:
+
+| Role | Actions | Examples |
+|---|---|---|
+| `mains-switch` | `on`, `off`, `state` -> `{"state": "on"\|"off", "power_w"}` | `ha-switch`, `kq-bridge` relay |
+| `supply` | `read` -> `{"voltage", "current", "power", "status"}`, `set`, `output` | `kuaiqu-psu` |
+| `meter` | `read` -> `{"value", "unit", "status"}`, `log` | `zt703s` |
+| `scope` | `meas`, `wave` | `zt703s` |
+| `vna`, `spectrum` | `sweep`, `scan` | `nanovna`, `tinysa` |
+
+A type maps each role action to a tool command (`read = "kq -j -p {port} read"`) or a built-in
+driver. `lab` and agents then use roles, not tools: `lab power` takes any `mains-switch` up the
+wiring, a test script reads any `meter`. A new component that fills a role works with everything
+that uses the role, whatever language its tool is written in.
+
+## Power through the wiring
+
+The supply type declares a `mains` input and nothing about how it is switched. `lab power psu off`
+walks from `psu.mains` upstream over the wires to the first port that has an `off` action
+(here `bridge1.relay.nc`, else `plug3.out`) and runs it. `cycle` = off, wait, on, then wait until
+the component answers again. The same works for anything with a mains input. `kq power` goes away
+once `lab power` exists; the bridge relay becomes `kq relay 1|0` (state without an argument).
+
+## Per-component commands
+
+`lab install` puts a command named after each component on PATH: `psu read` runs
+`kq -p /dev/ttyACM0 read`, `psu2 read` the second supply. Before linking, it checks the name
+against every command on PATH (`command -v`) and its own links; on a clash it refuses and names
+the program that has the name, so the component can be renamed. The tool commands (`kq`, `zt`)
+stay as they are.
+
+## Languages
+
+`lab` is Python (standard library). A component's tool can be in any language: the contract is
+the tool conventions (`-j`, `guide`, `commands`, `skill`), not the language. A type that needs a
+build says so:
+
+```toml
+[tool]
+name = "foo"
+build = "cargo build --release"  # run in the tool's folder by lab install
+exe = "target/release/foo"
+```
+
+## How tools fit in
+
+Tools do not read `lab.toml`. `lab` resolves a component to a tool and its flags (`--port`,
+`--serial`, env such as `KQ_POWER_VIA`) and runs it. A new tool becomes a component by adding a
+type file that names it. The installer still links every tool, so `kq read` keeps working on a
+bench with one supply.
+
+`components/` holds types for everything in `tools/`, plus types without a tool: `ha-switch`,
+`ch340` (a plain UART adapter, not isolated: its GND ties `usb` and `uart` together), a DUT board,
+a probe.
+
+## Files
+
+| File | In git | Holds |
+|---|---|---|
+| `components/*.toml` | yes | component types |
+| `benches/<name>.toml` | yes | a bench; `benches/filip.toml` is this one |
+| `.env` | no (ignored) | secrets and per-machine values, and `LAB_BENCH=filip` to pick the bench |
+| `~/.local/state/ai-ee-lab/wires.json` | no | temporary wires |
+
+TOML is read with Python's `tomllib` (standard library, 3.11+); no YAML dependency.
+
+Any string value in a bench file can be literal (`entity = "switch.plug3"`) or take values from
+the environment and `.env`: `token = "${HA_TOKEN}"`, `"$$"` for a literal `$`. A missing variable
+is an error that names it. `lab check` warns about values that look like tokens or passwords, so
+a bench file can be committed safely.
+
+## Safety rules lab enforces
+
+- `power`, `update` and anything that energizes need `--yes`, as in the tools.
+- Before `power on` or an output on: list what is wired (permanent and temporary) to the output
+  and to the mains path.
+- `check` warns when a wire joins two ground domains a type marks as isolated, and when a
+  `probe` port is on a `mains` net.
+
+## Migration
+
+1. `lab` with `status`, `detect`, `show`, `run`, and types for kq, kq-bridge, ch340, zt,
+   nanovna, tinysa, ha-switch. The `identify` fields in CONVENTIONS.md and in each tool's `info`.
+2. Ground domains and `check`; `wire add/clear`.
+3. `power` through the wiring, the `ha-switch` driver, `kq relay`; then `kq power` is removed.
+4. `install`: builds, per-component commands with the clash check, the bench skill.
+5. `update` (kq-bridge first, then OpenOSC).
+6. `lab show --svg`: the same wiring drawn for people (below). Each component box shows its name,
+   type, serial (or socket) and state (connected, disconnected), so the drawing also
+   tells which physical device is which.
+
+## Decisions (2026-12-06)
+
+1. Switches are components with actions, not tools: `ha-switch` uses a driver inside `lab`.
+   The supply only has a mains input; `lab power` follows the wiring.
+2. Each component gets a command of its own name; `lab install` refuses names that clash.
+3. Bench files hold no secrets: literals or `${VAR}` from `.env`/the environment. Bench files
+   are committed under `benches/`.
+4. The wiring is for agents first: `lab show -j` and the bench skill carry every component,
+   port and wire from step 1. A drawing of the same data comes last, for people (an agent that
+   reads images can use it too). A type may carry `icon` (an SVG symbol with its port
+   positions) from the start, so components can be drawn later with their real pins and wires
+   instead of labels. tscircuit was tried for the bridge schematic: it needs bun and replaced
+   traces with net labels, so a small renderer of our own is the default plan.
