@@ -1,0 +1,1606 @@
+#!/usr/bin/env python3
+"""tinysa - Controls a tinySA spectrum analyzer and signal generator over USB.
+
+Examples
+  tinysa find                                list connected tinySAs
+  tinysa status                              sweep, RBW, attenuation, mode, battery
+  tinysa scan 88M 108M -N 1000 -q            peaks and noise floor of the FM band
+  tinysa scan 100M                           level at one frequency
+  tinysa read                                the trace the device is showing now
+  tinysa gen 100M --level -30 --on           signal generator on LOW output
+  tinysa shot screen.png                     screenshot of the display
+
+AI agents: start with 'tinysa guide' (workflows, JSON fields, safety) and
+'tinysa -j commands' (every command and option as JSON). Add -j to any command for JSON.
+Run 'tinysa <command> -h' for the options and examples of each command.
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import signal
+import struct
+import sys
+import time
+import zlib
+from collections import Counter
+from datetime import datetime, timezone
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    sys.exit("tinysa needs pyserial: pacman -S python-pyserial (or pip install pyserial)")
+
+TOOL = "tinysa"
+
+USB_IDS = [(0x0483, 0x5740)]   # STM32 virtual COM port, shared with the NanoVNA and other STM32 devices
+# product strings of ports that may be a tinySA but do not say so; anything else that is not a tinySA is skipped
+GENERIC_PRODUCTS = ("", "chibios/rt virtual com port", "stm32 virtual comport", "virtual com port")
+BAUD = 115200                  # ignored by USB CDC
+PROMPT = b"ch> "
+ENV_PORT = "TINYSA_PORT"
+
+FREQ_MAX = 960_000_000         # top of the tinySA (basic) HIGH input range
+POINTS_MAX = 290               # display sweep points (POINTS_COUNT for the STM32F072 build)
+SCAN_MAX = 30000               # points per scan accepted by this tool (scanraw has no firmware limit)
+UNITS = ["dBm", "dBmV", "dBuV", "RAW", "V", "Vpp", "W", "dBV"]
+DB_UNITS = ("dBm", "dBmV", "dBuV", "dBV")
+AVERAGES = ["off", "minh", "maxh", "maxd", "aver4", "aver16", "aver", "quasi"]
+MEASURES = {   # device MEASURE mode -> values it asks for (in order), from cmd_measure / menu_measure_acb
+    "off": [], "harmonic": ["fundamental_hz"], "oip3": ["left_hz", "right_hz"],
+    "phase_noise": ["signal_hz", "offset_hz"], "snr": ["signal_hz", "bandwidth_hz"],
+    "3db_width": [], "occupied_width": ["value"], "am": ["signal_hz", "modulation_hz"],
+    "fm": ["signal_hz", "modulation_hz", "deviation_hz"], "thd": [],
+    "channel_power": ["center_hz", "width_hz"], "linear": []}
+GEN_LEVELS = {"low": (-76.0, -6.0), "high": (-38.0, 13.0)}   # dBm, from cmd_level
+BUSY_HINT = "; if the device is in a self test or a touch test, wait or press the jog button"
+
+
+# ---------------------------------------------------------------- generic helpers
+
+class ToolError(Exception):
+    """Expected failures: printed as 'tinysa: msg' (or {"error": msg} with -j), exit 1."""
+
+
+SI = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0,
+      "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}
+
+
+def si(text):
+    """'1ms' -> 0.001, '14.2M' -> 14200000, '2k' -> 2000"""
+    m = re.fullmatch(r"\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?)\s*([pnuµmkKMG]?)[A-Za-z%]*\s*",
+                     str(text))
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    return float(m.group(1)) * SI[m.group(2)]
+
+
+def freq(text):
+    f = si(text)
+    if not 0 <= f <= FREQ_MAX:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is outside 0..960 MHz (write MHz as M; m means milli)")
+    return int(round(f))
+
+
+def duration(text):
+    """'90' / '90s' / '10m' / '2h' / '1h30m' -> seconds"""
+    t = str(text).strip().lower()
+    if re.fullmatch(r"[0-9]*\.?[0-9]+", t):
+        return float(t)
+    total, pos = 0.0, 0
+    for m in re.finditer(r"([0-9]*\.?[0-9]+)\s*(ms|s|m|h|d)", t):
+        if m.start() != pos:
+            break
+        total += float(m.group(1)) * {"ms": 1e-3, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+        pos = m.end()
+    if pos == 0 or pos != len(t):
+        raise argparse.ArgumentTypeError(f"not a duration: {text!r} (e.g. 30s, 10m, 2h)")
+    return total
+
+
+def auto_or(fn):
+    """argparse type: 'auto' or fn(text)."""
+    def parse(text):
+        return "auto" if str(text).lower() == "auto" else fn(text)
+    parse.__name__ = fn.__name__
+    return parse
+
+
+def on_off(text):
+    t = str(text).lower()
+    if t not in ("on", "off"):
+        raise argparse.ArgumentTypeError("on or off")
+    return t
+
+
+def eng(v, unit="", digits=4):
+    """1.2345e-3, 'V' -> '1.2345 mV'"""
+    if v is None:
+        return "--"
+    if v == 0:
+        return f"0 {unit}".strip()
+    for exp, pre in ((1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"),
+                     (1e-6, "µ"), (1e-9, "n"), (1e-12, "p")):
+        if abs(v) >= exp * 0.9999:
+            return f"{v / exp:.{digits}g} {pre}{unit}".strip()
+    return f"{v:.{digits}g} {unit}".strip()
+
+
+def num(v, fmt):
+    return "--" if v is None else format(v, fmt)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
+
+
+def emit(args, data, text=None):
+    """JSON with -j, else `text`, else a key/value listing."""
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    elif text is not None:
+        print(text)
+    elif isinstance(data, dict):
+        w = max((len(k) for k in data), default=0)
+        for k, v in data.items():
+            print(f"{k:<{w}}  {v}")
+    else:
+        print(data)
+
+
+class Stop:
+    """Ctrl+C / SIGTERM set Stop.flag so long loops finish and still write their summary."""
+    flag = False
+
+    @classmethod
+    def install(cls):
+        def handler(*_):
+            cls.flag = True
+        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGTERM, handler)
+
+
+class Summary:
+    """Running min/max/mean/stdev of a series (None values are counted as invalid)."""
+
+    def __init__(self):
+        self.n, self.bad, self.sum, self.sum2 = 0, 0, 0.0, 0.0
+        self.min = self.max = self.first = self.last = None
+
+    def add(self, v):
+        if v is None:
+            self.bad += 1
+            return
+        self.n += 1
+        self.sum += v
+        self.sum2 += v * v
+        self.min = v if self.min is None else min(self.min, v)
+        self.max = v if self.max is None else max(self.max, v)
+        self.first = v if self.first is None else self.first
+        self.last = v
+
+    def result(self):
+        mean = self.sum / self.n if self.n else None
+        sd = math.sqrt(max(0.0, self.sum2 / self.n - mean * mean)) if self.n else None
+        return {"count": self.n, "invalid": self.bad, "min": self.min, "max": self.max,
+                "mean": mean, "stdev": sd, "first": self.first, "last": self.last}
+
+
+def open_csv(path, header):
+    """Append-mode CSV writer; writes the header only to a new/empty file."""
+    if not path or path == "-":
+        return None, None
+    new = not os.path.exists(path) or os.path.getsize(path) == 0
+    f = open(path, "a", newline="")
+    w = csv.writer(f)
+    if new:
+        w.writerow(header)
+        f.flush()
+    return f, w
+
+
+# ---------------------------------------------------------------- device access
+
+def candidate_ports():
+    """Ports with the tinySA USB ID. verified = the USB product/manufacturer names a tinySA;
+    ports that name another product (NanoVNA ...) are left out; generic names need 'info'."""
+    out = []
+    for p in list_ports.comports():
+        if (p.vid, p.pid) not in USB_IDS:
+            continue
+        names = f"{p.product or ''} {p.manufacturer or ''}".lower()
+        if "tinysa" in names:
+            verified = True
+        elif (p.product or "").strip().lower() in GENERIC_PRODUCTS:
+            verified = False
+        else:
+            continue
+        out.append({"port": p.device, "serial": p.serial_number, "product": p.product,
+                    "manufacturer": p.manufacturer, "vid": p.vid, "pid": p.pid, "verified": verified})
+    return sorted(out, key=lambda d: (not d["verified"], d["port"]))
+
+
+def parse_info(lines):
+    """'info' reply -> dict. First line: 'tinySA v0.3ZS304'."""
+    text = "\n".join(lines)
+    d = {"model": lines[0] if lines else None, "version": None, "build": None, "platform": None,
+         "max_points": POINTS_MAX, "lcd_width": 320, "lcd_height": 240}
+    for key, pat in (("version", r"Version:\s*(\S+)"), ("build", r"Build Time:\s*(.+)"),
+                     ("platform", r"Platform:\s*(.+)")):
+        m = re.search(pat, text)
+        if m:
+            d[key] = m.group(1).strip()
+    return d
+
+
+class Device:
+    def __init__(self, port=None, timeout=3.0, verbose=False):
+        self.timeout = timeout
+        self.verbose = verbose
+        self.s = None
+        self.port = None
+        self.serial = None
+        self.info = None
+        self._zero = None
+        self.want_port = port or os.environ.get(ENV_PORT)
+        self.open()
+
+    def _ports(self):
+        """Ports to try: the requested one, else the named tinySAs, else the generic ones."""
+        cands = {c["port"]: c for c in candidate_ports()}
+        if self.want_port:
+            return cands, [self.want_port]
+        named = [p for p, c in cands.items() if c["verified"]]
+        return cands, named or list(cands)
+
+    def open(self, wait=0.0):
+        cands, ports = self._ports()
+        end = time.time() + wait
+        while True:
+            errors = []
+            for port in ports:
+                try:
+                    self._connect(port)
+                    self.serial = cands.get(port, {}).get("serial")
+                    return
+                except ToolError as e:
+                    errors.append(f"{port}: {e}")
+            if time.time() >= end:
+                break
+            time.sleep(0.5)
+            cands, ports = self._ports()
+        if not ports:
+            raise ToolError("no tinySA found (check USB and that it is switched on, or pass --port)")
+        raise ToolError("no tinySA answered: " + "; ".join(errors))
+
+    def _connect(self, port):
+        try:
+            self.s = serial.Serial(port, BAUD, timeout=self.timeout, write_timeout=self.timeout,
+                                   exclusive=True)
+        except serial.SerialException as e:
+            hint = "; another program (tinySA-App, QtTinySA?) has it open" if "lock" in str(e) else ""
+            raise ToolError(f"cannot open ({e}){hint}") from e
+        try:
+            self.sync()
+            info = parse_info(self.cmd("info"))
+        except ToolError:
+            self.close()
+            raise
+        except serial.SerialTimeoutException:
+            self.close()
+            raise ToolError("the device does not read commands: its shell is stuck in a command "
+                            "(press the jog button, or power-cycle it)") from None
+        if not info["model"] or "tinysa" not in info["model"].lower():
+            self.close()
+            raise ToolError(f"not a tinySA (info: {info['model']!r})")
+        self.port, self.info = port, info
+
+    def close(self):
+        if self.s:
+            try:
+                self.s.reset_output_buffer()   # else close() waits for bytes a stuck device never reads
+                self.s.close()
+            except Exception:
+                pass
+        self.s = None
+
+    def sync(self):
+        """Get a fresh prompt and drop leftover output (e.g. of an interrupted scan)."""
+        self.s.reset_input_buffer()
+        self.s.write(b"\r")
+        buf, end, old = b"", time.time() + self.timeout, self.s.timeout
+        self.s.timeout = 0.3   # after a prompt, 0.3 s of silence means the device is idle
+        try:
+            while True:
+                chunk = self.s.read(4096)
+                buf += chunk
+                if not chunk and buf.endswith(PROMPT):
+                    return
+                if time.time() > end:
+                    raise ToolError("no shell prompt (not a tinySA, still booting, or busy" + BUSY_HINT + ")")
+        finally:
+            self.s.timeout = old
+
+    def write(self, cmd):
+        if self.verbose:
+            print(f"-> {cmd}", file=sys.stderr)
+        self.s.write((cmd + "\r").encode())
+        self.s.flush()
+
+    def _with_timeout(self, timeout, fn):
+        old = self.s.timeout
+        self.s.timeout = timeout or self.timeout
+        try:
+            return fn()
+        finally:
+            self.s.timeout = old
+
+    def read_echo(self, cmd):
+        line = self.s.read_until(b"\r\n")
+        if not line.endswith(b"\r\n"):
+            raise ToolError(f"no reply to {cmd!r}")
+
+    def read_prompt(self, cmd, timeout=None):
+        data = self._with_timeout(timeout, lambda: self.s.read_until(PROMPT))
+        if not data.endswith(PROMPT):
+            raise ToolError(f"timeout waiting for the reply to {cmd!r}{BUSY_HINT}")
+        return data[:-len(PROMPT)]
+
+    def cmd(self, cmd, timeout=None):
+        """Send a shell command; return the reply lines without echo and prompt."""
+        self.write(cmd)
+        self.read_echo(cmd)
+        text = self.read_prompt(cmd, timeout).decode(errors="replace")
+        lines = [ln.strip() for ln in text.replace("\r", "").split("\n") if ln.strip()]
+        if self.verbose:
+            for ln in lines:
+                print(f"<- {ln}", file=sys.stderr)
+        return lines
+
+    def set(self, cmd):
+        """A setting command: the firmware answers a bad value with its usage text."""
+        reply = self.cmd(cmd)
+        if reply and re.match(r"(usage|key unmatched|err|frequency range|sweep points|keypad active|command timeout)",
+                              reply[0], re.I):
+            raise ToolError(f"{cmd!r} rejected: {' / '.join(reply)}")
+        return reply
+
+    def value(self, cmd):
+        """Read a value that the firmware prints after the usage line: 'usage: rbw ...' / '621kHz'."""
+        reply = self.cmd(cmd)
+        return reply[-1] if reply else None
+
+    def zero_level(self):
+        """scanraw offset in dBm (config.ext_zero_level, 128 on the tinySA basic)."""
+        if self._zero is None:
+            self._zero = int(re.match(r"-?\d+", self.value("zero")).group())
+        return self._zero
+
+    def sweep_get(self):
+        start, stop, points = self.cmd("sweep")[0].split()
+        return int(start), int(stop), int(points)
+
+    def paused(self):
+        return self.cmd("status")[0].lower().startswith("paused")
+
+    def scanraw(self, start, stop, points):
+        """Levels in dBm at start + i*(stop-start)/points. Ctrl+C sends 'abort' and returns
+        the points measured so far. Does not change the device sweep."""
+        c = f"scanraw {start} {stop} {points}"
+        self.write(c)
+        self.read_echo(c)
+        old = self.s.timeout
+        self.s.timeout = 0.5
+        vals, buf, aborted, idle = [], b"", False, 0.0
+        try:
+            while True:
+                chunk = self.s.read(4096)
+                if not chunk:
+                    idle += 0.5
+                    if idle > 10:
+                        raise ToolError(f"scanraw stopped sending data{BUSY_HINT}")
+                idle = 0.0 if chunk else idle
+                buf += chunk
+                if Stop.flag and not aborted:
+                    self.write("abort")
+                    aborted = True
+                if not vals and buf and buf[:1] != b"{":
+                    i = buf.find(b"{")
+                    if i < 0:
+                        if len(buf) > 200:
+                            raise ToolError(f"unexpected scanraw reply: {buf[:80]!r}")
+                        continue
+                    buf = buf[i:]
+                if buf[:1] == b"{":
+                    buf = buf[1:]
+                pos, done = 0, False
+                while pos < len(buf):
+                    if buf[pos:pos + 1] == b"}":
+                        done = True
+                        break
+                    if len(buf) - pos < 3:
+                        break
+                    if buf[pos:pos + 1] != b"x":
+                        if aborted:   # the echo of 'abort' lands inside the data
+                            done = True
+                            break
+                        raise ToolError("scanraw data out of step")
+                    vals.append(buf[pos + 1] | buf[pos + 2] << 8)
+                    pos += 3
+                buf = buf[pos:]
+                if done:
+                    break
+            if aborted:
+                self.sync()                      # drop the rest of the data, the echo and both prompts
+            elif not buf[1:].endswith(PROMPT):   # the prompt follows '}' directly
+                self.read_prompt(c, 5.0)
+        finally:
+            self.s.timeout = old
+        zero = self.zero_level()
+        step = (stop - start) / points
+        return [(round(start + step * i), v / 32.0 - zero) for i, v in enumerate(vals)]
+
+
+def sweep_once(dev, count, timeout):
+    """Run `count` sweeps and pause ('pause', 'resume N'), polling 'status'. The firmware's 'wait' and
+    'waitscan' block the shell until the sweeps end, which with trigger single can be forever
+    (only the jog button breaks them)."""
+    dev.cmd("pause")              # 'resume N' only pauses afterwards if the sweep was paused (as waitscan does)
+    dev.cmd(f"resume {count}")
+    end = time.time() + timeout
+    while not dev.paused():
+        if time.time() > end:
+            dev.cmd("pause")
+            raise ToolError(f"no complete sweep within {timeout:g} s (trigger level not reached?); "
+                            "the device is paused")
+        time.sleep(0.1)
+
+
+def sweep_time_s(dev):
+    m = re.match(r"([\d.]+)\s*(ms|s)", dev.value("sweeptime") or "")
+    return float(m.group(1)) / (1000 if m.group(2) == "ms" else 1) if m else 1.0
+
+
+# ---------------------------------------------------------------- analysis
+
+def peaks(recs, count, threshold_db, floor):
+    """Local maxima at least threshold_db above the noise floor, strongest first, at least
+    3 points apart."""
+    lv = [r["level"] for r in recs]
+    cand = [i for i in range(len(lv))
+            if lv[i] >= floor + threshold_db
+            and (i == 0 or lv[i] >= lv[i - 1]) and (i == len(lv) - 1 or lv[i] > lv[i + 1])]
+    out = []
+    for i in sorted(cand, key=lambda i: -lv[i]):
+        if all(abs(i - j) > 3 for j in out):
+            out.append(i)
+        if len(out) >= count:
+            break
+    return [{"freq_hz": recs[i]["freq_hz"], "level": round(lv[i], 2),
+             "above_floor_db": round(lv[i] - floor, 2)} for i in out]
+
+
+def harmonics(recs, f0, n_max=10):
+    """Strongest point within +-2 points of each k*f0 inside the scan; THD from levels in dBm."""
+    fs = [r["freq_hz"] for r in recs]
+    step = (fs[-1] - fs[0]) / max(1, len(fs) - 1)
+    out = []
+    for k in range(1, n_max + 1):
+        f = k * f0
+        if f > fs[-1] + step / 2:
+            break
+        if f < fs[0] - step / 2:
+            continue
+        i = min(range(len(fs)), key=lambda j: abs(fs[j] - f))
+        win = range(max(0, i - 2), min(len(fs), i + 3))
+        j = max(win, key=lambda j: recs[j]["level"])
+        out.append({"n": k, "freq_hz": fs[j], "level": round(recs[j]["level"], 2)})
+    fund = next((h for h in out if h["n"] == 1), None)
+    if fund:
+        for h in out:
+            h["dbc"] = round(h["level"] - fund["level"], 2)
+    thd = None
+    if fund and len(out) > 1:
+        p = sum(10 ** (h["level"] / 10) for h in out if h["n"] > 1)
+        thd = 100 * math.sqrt(p / 10 ** (fund["level"] / 10))
+    return {"fundamental_hz": f0, "harmonics": out,
+            "thd_percent": None if thd is None else round(thd, 4),
+            "thd_db": None if thd is None else round(20 * math.log10(thd / 100), 2)}
+
+
+def sweep_summary(recs, unit, n_peaks, threshold):
+    lv = sorted(r["level"] for r in recs)
+    top = max(recs, key=lambda r: r["level"])
+    s = {"start_hz": recs[0]["freq_hz"], "stop_hz": recs[-1]["freq_hz"], "points": len(recs),
+         "step_hz": (recs[-1]["freq_hz"] - recs[0]["freq_hz"]) / max(1, len(recs) - 1),
+         "unit": unit, "peak_level": round(top["level"], 4), "peak_hz": top["freq_hz"],
+         "min_level": round(lv[0], 4), "mean_level": None, "noise_floor": round(lv[len(lv) // 2], 4),
+         "peaks": []}
+    if unit in DB_UNITS:
+        s["mean_level"] = round(10 * math.log10(sum(10 ** (v / 10) for v in lv) / len(lv)), 4)
+        s["peaks"] = peaks(recs, n_peaks, threshold, s["noise_floor"])
+    else:
+        s["mean_level"] = sum(lv) / len(lv)
+    return s
+
+
+def summary_text(s):
+    t = (f"{eng(s['start_hz'], 'Hz', 7)} .. {eng(s['stop_hz'], 'Hz', 7)}, {s['points']} points: "
+         f"peak {s['peak_level']:.2f} {s['unit']} at {eng(s['peak_hz'], 'Hz', 7)}, "
+         f"noise floor {s['noise_floor']:.2f} {s['unit']}")
+    for p in s["peaks"]:
+        t += f"\n  {eng(p['freq_hz'], 'Hz', 7):>14}  {p['level']:8.2f} {s['unit']}  (+{p['above_floor_db']:.1f} dB)"
+    return t
+
+
+def report_sweep(args, recs, unit, source):
+    if not recs:
+        raise ToolError("no points measured")
+    if args.output:
+        with open(args.output, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["freq_hz", f"level_{unit}"])
+            w.writerows([r["freq_hz"], r["level"]] for r in recs)
+    if len(recs) == 1:
+        return emit(args, {**recs[0], "unit": unit},
+                    f"{eng(recs[0]['freq_hz'], 'Hz', 9)}  {recs[0]['level']:.2f} {unit}")
+    if not args.quiet:
+        for r in recs:
+            emit(args, {**r, "unit": unit}, f"{r['freq_hz']:>11}  {r['level']:9.3f}")
+    s = sweep_summary(recs, unit, args.peaks, args.threshold)
+    s["source"] = source
+    if getattr(args, "harmonics", None):
+        s["harmonics"] = harmonics(recs, args.harmonics)
+    if args.output:
+        s["file"] = os.path.abspath(args.output)
+    if args.json:
+        print(json.dumps({"summary": s}))
+    else:
+        print(summary_text(s))
+        if "harmonics" in s:
+            h = s["harmonics"]
+            for x in h["harmonics"]:
+                print(f"  H{x['n']:<2} {eng(x['freq_hz'], 'Hz', 7):>14}  {x['level']:8.2f} dBm  "
+                      f"{num(x.get('dbc'), '+.2f')} dBc")
+            print(f"  THD {num(h['thd_percent'], '.3f')} %")
+        if args.output:
+            print(f"-> {args.output}")
+
+
+# ---------------------------------------------------------------- commands: read
+
+def cmd_find(args):
+    ports = candidate_ports()
+    if args.json:
+        print(json.dumps(ports))
+    elif not ports:
+        print("no tinySA found (USB ID 0483:5740 with a tinySA or generic product name)")
+    else:
+        for p in ports:
+            print(f"{p['port']}  {p['product']}  serial {p['serial']}"
+                  + ("" if p["verified"] else "  (generic name, checked with 'info' on connect)"))
+
+
+def cmd_info(dev, args):
+    emit(args, {"port": dev.port, "serial": dev.serial, **dev.info})
+
+
+def generator_mode(dev):
+    """'input', 'low_output' or 'high_output': 'level' prints its range only in output modes."""
+    reply = " ".join(dev.cmd("level"))
+    return "low_output" if "-76" in reply else "high_output" if "-38" in reply else "input"
+
+
+def parse_num(text):
+    m = re.search(r"-?[\d.]+(?:e[-+]?\d+)?", text or "")
+    return float(m.group()) if m else None
+
+
+def parse_hz(text):
+    """'621kHz' / '433.800000MHz' / '10000000Hz' -> Hz"""
+    m = re.search(r"(-?[\d.]+)\s*([kMG]?)Hz", text or "")
+    return float(m.group(1)) * SI[m.group(2)] if m else None
+
+
+def markers(dev):
+    out = []
+    for ln in dev.cmd("marker"):
+        p = ln.split()
+        if len(p) == 4 and p[0].isdigit():
+            out.append({"marker": int(p[0]), "index": int(p[1]), "freq_hz": int(p[2]), "value": float(p[3])})
+    return out
+
+
+def traces(dev):
+    out = []
+    for ln in dev.cmd("trace"):
+        m = re.match(r"(\d+):\s*(.+?)\s+(-?[\d.]+)\s+(-?[\d.]+)$", ln)   # the firmware prints dBuV with a space
+        if m:
+            out.append({"trace": int(m.group(1)), "unit": m.group(2).replace(" ", "").replace("\x1d", "u"),   # 0x1d: the font's micro sign
+                        "ref_level": float(m.group(3)), "scale": float(m.group(4))})
+    return out
+
+
+def status(dev):
+    start, stop, points = dev.sweep_get()
+    att = dev.value("attenuate")
+    vb = parse_num(dev.value("vbat"))
+    return {
+        "start_hz": start, "stop_hz": stop, "points": points, "paused": dev.paused(),
+        "mode": generator_mode(dev),
+        "rbw_hz": parse_hz(dev.value("rbw")),
+        "attenuation_db": parse_num(att), "sweep_time_s": sweep_time_s(dev),
+        "averaging": (dev.value("calc") or "").lower(),
+        "ext_gain_db": parse_num(dev.value("ext_gain")),
+        "traces": traces(dev), "markers": markers(dev),
+        "channel_power_dbm": [parse_num(ln.split(":")[-1]) for ln in dev.cmd("channel")],
+        "battery_v": None if vb is None else vb / 1000, "vbat_offset_mv": parse_num(dev.value("vbat_offset")),
+        "if_hz": parse_hz(dev.value("if")), "ref_10mhz_hz": parse_hz(dev.value("actual_freq")),
+        "zero_level_dbm": dev.zero_level(), "serial_baud": int(parse_num(dev.value("usart_cfg"))),
+        "deviceid": int(parse_num(dev.value("deviceid"))),
+    }
+
+
+def cmd_status(dev, args):
+    st = status(dev)
+    if args.json:
+        return emit(args, st)
+    print(f"sweep     {eng(st['start_hz'], 'Hz', 9)} .. {eng(st['stop_hz'], 'Hz', 9)}, {st['points']} points"
+          f"{', paused' if st['paused'] else ''}; mode {st['mode']}")
+    print(f"rbw       {eng(st['rbw_hz'], 'Hz')}, attenuation {st['attenuation_db']} dB, "
+          f"sweep time {st['sweep_time_s']} s, averaging {st['averaging']}")
+    for t in st["traces"]:
+        print(f"trace {t['trace']}   {t['unit']}, ref {t['ref_level']}, {t['scale']}/div"
+              + (", frozen" if t["frozen"] else ""))
+    for m in st["markers"]:
+        print(f"marker {m['marker']}  {eng(m['freq_hz'], 'Hz', 9)}  {m['value']:.2f}")
+    print(f"battery   {st['battery_v']} V; IF {eng(st['if_hz'], 'Hz', 7)}; 10 MHz ref "
+          f"{st['ref_10mhz_hz']:.0f} Hz; UART {st['serial_baud']} baud")
+
+
+def scan_args(args):
+    start = args.start
+    stop = args.stop if args.stop is not None else start
+    if stop < start:
+        raise ToolError("stop must not be below start")
+    n = args.points if args.points is not None else 1 if stop == start else 290
+    if not 1 <= n <= SCAN_MAX:
+        raise ToolError(f"points must be 1..{SCAN_MAX}")
+    return start, stop, n
+
+
+def scan_recs(dev, start, stop, n):
+    """scanraw spreads n points over [start, stop); n-1 intervals keep stop the last point."""
+    if n == 1 or start == stop:
+        pts = dev.scanraw(start, stop, n)
+    else:
+        step = (stop - start) / (n - 1)
+        pts = dev.scanraw(start, int(round(stop + step)), n)
+    return [{"freq_hz": f, "level": round(v, 4)} for f, v in pts]
+
+
+def cmd_scan(dev, args):
+    start, stop, n = scan_args(args)
+    Stop.install()
+    recs = scan_recs(dev, start, stop, n)
+    if start == stop and n > 1:   # zero span: a series of samples at one frequency
+        for i, r in enumerate(recs):
+            r["sample"] = i
+    report_sweep(args, recs, "dBm", "scan" + (" (aborted)" if Stop.flag else ""))
+
+
+def cmd_read(dev, args):
+    fs = [int(x) for x in dev.cmd("frequencies")]
+    sel = {"measured": 2, "stored": 1, "raw": 0}[args.trace]
+    vals = [float(x) for x in dev.cmd(f"data {sel}")]
+    unit = traces(dev)[0]["unit"] if traces(dev) else "dBm"
+    recs = [{"freq_hz": f, "level": round(v, 4)} for f, v in zip(fs, vals)]
+    report_sweep(args, recs, unit, f"device trace ({args.trace})")
+
+
+def cmd_measure(dev, args):
+    need = MEASURES[args.mode]
+    if len(args.values) != len(need):
+        raise ToolError(f"measure {args.mode} needs {len(need)} value(s): {' '.join(need) or 'none'}")
+    vals = [str(int(v)) if float(v).is_integer() else str(v) for v in (si(x) for x in args.values)]
+    if args.mode == "fm" and not 1000 <= float(vals[1]) <= 2500:
+        raise ToolError("measure fm: the firmware accepts a modulation frequency of 1k..2.5k")
+    dev.set(" ".join(["measure", args.mode, *vals]))
+    if args.mode != "off":
+        was_paused = dev.paused()
+        sweep_once(dev, args.sweeps, sweep_time_s(dev) * 2 * args.sweeps + 10)
+        if not was_paused:
+            dev.cmd("resume")
+    d = {"mode": args.mode, "values": dict(zip(need, (float(v) for v in vals))),
+         "markers": markers(dev)}
+    if args.mode in ("channel_power", "snr"):
+        d["channel_power_dbm"] = [parse_num(ln.split(":")[-1]) for ln in dev.cmd("channel")]
+    if args.shot:
+        d["file"] = save_shot(dev, args.shot)
+    emit(args, d)
+
+
+def cmd_log(dev, args):
+    start, stop, n = scan_args(args)
+    if start == stop:
+        n = 1
+    fh, w = open_csv(args.output, ["time", "elapsed_s", "peak_dbm", "peak_hz", "noise_floor_dbm"])
+    Stop.install()
+    lv, fr = Summary(), Summary()
+    t0, k = time.time(), 0
+    try:
+        while not Stop.flag:
+            if args.duration and time.time() - t0 >= args.duration:
+                break
+            if args.count and k >= args.count:
+                break
+            tick = t0 + k * args.interval
+            if tick > time.time():
+                time.sleep(tick - time.time())
+            recs = scan_recs(dev, start, stop, n)
+            if not recs or Stop.flag and len(recs) < n:
+                break
+            top = max(recs, key=lambda r: r["level"])
+            floor = sorted(r["level"] for r in recs)[len(recs) // 2]
+            row = {"time": now_iso(), "elapsed_s": round(time.time() - t0, 3),
+                   "peak_dbm": top["level"], "peak_hz": top["freq_hz"], "noise_floor_dbm": floor}
+            lv.add(row["peak_dbm"])
+            fr.add(row["peak_hz"])
+            if w:
+                w.writerow(list(row.values()))
+                fh.flush()
+            if not args.quiet:
+                emit(args, row, f"{row['time']}  {row['peak_dbm']:8.2f} dBm  {eng(row['peak_hz'], 'Hz', 9)}")
+            k += 1
+    finally:
+        if fh:
+            fh.close()
+    s = {"rows": k, "duration_s": round(time.time() - t0, 2),
+         "file": os.path.abspath(args.output) if args.output else None,
+         "peak_dbm": lv.result(), "peak_hz": fr.result()}
+    if args.json:
+        print(json.dumps({"summary": s}))
+    elif lv.n:
+        print(f"{k} rows; peak min {lv.min:.2f} max {lv.max:.2f} mean {lv.result()['mean']:.2f} dBm"
+              + (f" -> {args.output}" if args.output else ""), file=sys.stderr)
+
+
+# ---------------------------------------------------------------- screen
+
+def rgb565_png(px, width, height, path):
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for v in px[y * width:(y + 1) * width]:
+            rows += bytes(((v >> 8) & 0xF8, (v >> 3) & 0xFC, (v << 3) & 0xF8))
+
+    def chunk(tag, body):
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
+
+
+def capture(dev):
+    """'capture': screen pixels as RGB565 values (big endian on the wire), row by row."""
+    w, h = dev.info["lcd_width"], dev.info["lcd_height"]
+    dev.write("capture")
+    dev.read_echo("capture")
+    data = dev._with_timeout(10.0, lambda: dev.s.read(w * h * 2))
+    if len(data) != w * h * 2:
+        raise ToolError(f"short screenshot ({len(data)} of {w * h * 2} bytes){BUSY_HINT}")
+    dev.read_prompt("capture")
+    return struct.unpack(f">{w * h}H", data), w, h
+
+
+def save_shot(dev, path):
+    px, w, h = capture(dev)
+    rgb565_png(px, w, h, path)
+    return os.path.abspath(path)
+
+
+def cmd_shot(dev, args):
+    path = save_shot(dev, args.output or datetime.now().strftime("tinysa-%Y%m%d-%H%M%S.png"))
+    emit(args, {"file": path, "width": dev.info["lcd_width"], "height": dev.info["lcd_height"]}, path)
+
+
+def free_point(dev):
+    """The plot point farthest from anything drawn (the two most common colors are the
+    background and the grid), so a tap there opens the menu and moves no marker."""
+    px, w, h = capture(dev)
+    plain = {c for c, _ in Counter(px[y * w + x] for y in range(20, h - 20, 3)
+                                   for x in range(40, w - 40, 3)).most_common(2)}
+    best, where = -1, (w // 2, h // 2)
+    for y in range(40, h - 40, 8):
+        for x in range(60, w - 60, 8):
+            d = 0
+            for r in range(1, 25):
+                ring = [px[(y + dy) * w + x + dx] for dy in (-r, r) for dx in range(-r, r + 1)] + \
+                       [px[(y + dy) * w + x + dx] for dx in (-r, r) for dy in range(-r + 1, r)]
+                if any(p not in plain for p in ring):
+                    break
+                d = r
+            if d > best:
+                best, where = d, (x, y)
+    return where
+
+
+# ---------------------------------------------------------------- commands: settings
+
+def cmd_set(dev, args):
+    hw = [n for n in ("if_freq", "ref_freq", "vbat_offset", "zero") if getattr(args, n) is not None]
+    if hw and not args.yes:
+        raise ToolError(f"--{hw[0].replace('_', '-')} changes the instrument's hardware tuning; "
+                        "add --yes if the user asked for it")
+    if (args.start is not None or args.stop is not None) and (args.center is not None or args.span is not None):
+        raise ToolError("use --start/--stop or --center/--span, not both")
+    cmds = []
+    if args.mode:
+        cmds.append(f"mode {args.mode} input")
+    if args.start is not None or args.stop is not None or args.points is not None:
+        start, stop, points = dev.sweep_get()
+        start = start if args.start is None else args.start
+        stop = stop if args.stop is None else args.stop
+        if args.points is not None and not 2 <= args.points <= POINTS_MAX:
+            raise ToolError(f"--points must be 2..{POINTS_MAX}")
+        cmds.append(f"sweep {start} {stop} {args.points or points}")
+    for name, v in (("center", args.center), ("span", args.span), ("cw", args.cw)):
+        if v is not None:
+            cmds.append(f"sweep {name} {v}")
+    if args.rbw is not None:
+        cmds.append("rbw auto" if args.rbw == "auto" else f"rbw {args.rbw / 1000:g}")
+    if args.atten is not None:
+        cmds.append(f"attenuate {args.atten if args.atten == 'auto' else int(args.atten)}")
+    if args.sweeptime is not None:
+        cmds.append(f"sweeptime {args.sweeptime:g}")
+    if args.accuracy:
+        cmds.append(f"sweep {args.accuracy}")
+    if args.repeat is not None:
+        cmds.append(f"repeat {args.repeat}")
+    if args.spur:
+        cmds.append(f"spur {args.spur}")
+    if args.trigger:
+        cmds.append(f"trigger {args.trigger}")
+    if args.trigger_level is not None:
+        cmds.append(f"trigger {args.trigger_level:g}")
+    if args.line is not None:
+        cmds.append(f"line {args.line}")
+    if args.ext_gain is not None:
+        cmds.append(f"ext_gain {args.ext_gain:g}")
+    if args.deviceid is not None:
+        cmds.append(f"deviceid {args.deviceid}")
+    for opt, c in (("if_freq", "if"), ("ref_freq", "actual_freq"), ("vbat_offset", "vbat_offset"),
+                   ("zero", "zero")):
+        v = getattr(args, opt)
+        if v is not None:
+            cmds.append(f"{c} {int(v)}")
+    if not cmds:
+        raise ToolError("nothing to set (see 'tinysa set -h')")
+    for c in cmds:
+        dev.set(c)
+    emit(args, status(dev))
+
+
+def cmd_gen(dev, args):
+    if args.off:
+        dev.set("output off")
+        dev.set("mode low input")
+        return emit(args, {"output": "off", "mode": "input"})
+    if args.freq is None:
+        raise ToolError("gen FREQ [--level dBm] [--on], or gen --off")
+    lo, hi = GEN_LEVELS[args.out]
+    if args.level is not None and not lo <= args.level <= hi:
+        raise ToolError(f"--level for the {args.out.upper()} output is {lo:g}..{hi:g} dBm")
+    dev.set(f"mode {args.out} output")
+    dev.set("output off")                   # stays muted until everything is set
+    dev.set(f"freq {args.freq}")
+    if args.span:
+        dev.set(f"sweep span {args.span}")
+        if args.sweeptime:
+            dev.set(f"sweeptime {args.sweeptime:g}")
+    if args.level is not None:
+        dev.set(f"level {args.level:g}")
+    if args.level_change is not None:
+        dev.set(f"levelchange {args.level_change:g}")
+    if args.mod:
+        dev.set(f"modulation {args.mod}")
+        if args.mod_freq:
+            dev.set(f"modulation freq {int(args.mod_freq)}")
+    if args.on:
+        # measured: an 'output on' sent right after mode/freq/level is lost; after a command that
+        # runs in the sweep thread (vbat) it holds
+        dev.cmd("vbat")
+        dev.set("output on")
+    emit(args, {"output": "on" if args.on else "off (add --on)", "out": args.out, "freq_hz": args.freq,
+                "span_hz": args.span, "level_dbm": args.level, "level_change_db": args.level_change,
+                "modulation": args.mod, "modulation_hz": args.mod_freq})
+
+
+def cmd_calout(dev, args):
+    dev.set(f"caloutput {args.mhz}")
+    emit(args, {"cal_output": "off" if args.mhz == "off" else int(args.mhz) * 1_000_000})
+
+
+def cmd_trace(dev, args):
+    t = args.trace
+    cmds = []
+    if args.unit:
+        cmds.append(f"trace {args.unit}")
+    if args.scale is not None:
+        cmds.append(f"trace scale {args.scale}")
+    if args.ref is not None:
+        cmds.append(f"trace reflevel {args.ref}")
+    if args.avg:
+        cmds.append(f"calc {t or 1} {args.avg}")
+    for opt in ("copy", "subtract"):
+        v = getattr(args, opt)
+        if v is not None:
+            cmds.append(f"trace {t or 1} {opt} {v}")
+    for opt, word in (("freeze", "freeze"), ("view", "view")):
+        v = getattr(args, opt)
+        if v:
+            cmds.append(f"trace {t or 1} {word} {v}")
+    for c in cmds:
+        dev.set(c)
+    if args.values:
+        rows = [ln.split() for ln in dev.cmd(f"trace {t or 1} value")]
+        return emit(args, [{"index": int(r[3]), "value": float(r[4])} for r in rows if len(r) == 5])
+    emit(args, {"traces": traces(dev)})
+
+
+def cmd_marker(dev, args):
+    if args.all_off:
+        dev.set("marker off")
+        return emit(args, {"markers": markers(dev)})
+    m = args.marker
+    cmds = []
+    if m is None and (args.freq is not None or args.index is not None or args.peak or args.on or args.off):
+        raise ToolError("give the marker number")
+    if args.freq is not None:
+        if args.freq <= POINTS_MAX:
+            raise ToolError("--freq must be above 290 Hz (smaller numbers are point indexes)")
+        cmds.append(f"marker {m} {args.freq}")
+    if args.index is not None:
+        cmds.append(f"marker {m} {args.index}")
+    if args.peak:
+        cmds.append(f"marker {m} peak")
+    if args.delta is not None:
+        cmds.append(f"marker {m} delta {args.delta}")
+    for opt in ("noise", "tracking"):
+        v = getattr(args, opt)
+        if v:
+            cmds.append(f"marker {m} {opt} {v}")
+    if args.average:
+        cmds.append(f"marker {m} trace_aver {args.average}")
+    if args.trace is not None:
+        cmds.append(f"marker {m} trace {args.trace}")
+    if args.on:
+        cmds.append(f"marker {m} on")
+    if args.off:
+        cmds.append(f"marker {m} off")
+    for c in cmds:
+        dev.set(c)
+    emit(args, {"markers": markers(dev)})
+
+
+def cmd_pause(dev, args):
+    dev.cmd("pause")
+    emit(args, {"paused": dev.paused()})
+
+
+def cmd_resume(dev, args):
+    dev.cmd(f"resume {args.count}" if args.count else "resume")
+    emit(args, {"paused": dev.paused()})
+
+
+def cmd_single(dev, args):
+    """One sweep (also a triggered one), then paused; the trace stays on screen for 'read'."""
+    if args.trigger_level is not None:
+        # trigger single is one-shot: when it fires the firmware sets it to 'done' (T_DONE)
+        dev.set("trigger single")
+        dev.set(f"trigger {args.trigger_level:g}")
+    sweep_once(dev, args.count, args.timeout_s)
+    emit(args, {"paused": dev.paused(), "markers": markers(dev)})
+
+
+def cmd_save(dev, args):
+    if not args.yes:
+        raise ToolError(f"save writes the settings to flash slot {args.slot}; add --yes")
+    dev.set(f"save {args.slot}")
+    emit(args, {"saved": args.slot})
+
+
+def cmd_recall(dev, args):
+    if not args.yes:
+        raise ToolError("recall replaces the current settings; add --yes")
+    reply = dev.set(f"recall {args.slot}")
+    if any(ln.startswith("Err") for ln in reply):
+        raise ToolError(f"slot {args.slot} is empty; the device loaded its defaults")
+    emit(args, status(dev))
+
+
+def cmd_config(dev, args):
+    if not args.yes:
+        raise ToolError(f"config {args.action} " + ("writes the configuration to flash"
+                        if args.action == "save" else "erases the configuration and the level and "
+                        "touch calibration") + "; add --yes")
+    reply = dev.set("saveconfig" if args.action == "save" else "clearconfig 1234")
+    emit(args, {"action": args.action, "reply": reply})
+
+
+def cmd_serial(dev, args):
+    if args.save and not args.yes:
+        raise ToolError("--save writes the device configuration to flash; add --yes")
+    if args.baud:
+        dev.set(f"usart_cfg {args.baud}")
+    if args.save:
+        dev.set("saveconfig")
+    if args.send is not None:
+        if '"' in args.send:
+            raise ToolError("text cannot contain double quotes")
+        reply = dev.cmd(f'usart "{args.send}" {args.wait}', timeout=args.wait / 1000 + 5)
+        reply = [ln.replace("\x00", "") for ln in reply]    # an idle, unconnected RX reads 0x00
+        return emit(args, {"sent": args.send, "reply": [ln for ln in reply if ln]})
+    emit(args, {"baud": int(parse_num(dev.value("usart_cfg"))), "saved": bool(args.save),
+                "note": "baud of the serial header (UART), not USB; kept over power off only after "
+                        "--save --yes"})
+
+
+CORR_TABLES = ["low", "high", "out", "out_high"]
+OFFSETS = ["low", "high", "switch", "receive_switch", "low_output", "high_output"]
+
+
+def cmd_correction(dev, args):
+    if (args.set or args.reset or args.offset) and not args.yes:
+        raise ToolError("this changes the level calibration of the instrument; add --yes if the user asked for it")
+    if args.set:
+        table, idx, f, v = args.set
+        dev.set(f"correction {table} {int(idx)} {int(si(f))} {float(v):g}")
+    if args.reset:
+        dev.set(f"correction {args.reset} reset")
+    if args.offset:
+        mode, v = args.offset
+        if mode not in OFFSETS:
+            raise ToolError(f"offset mode is one of {', '.join(OFFSETS)}")
+        dev.set(f"leveloffset {mode.replace('_output', ' output')} {float(v):g}")
+    off = {}
+    for ln in dev.cmd("leveloffset"):
+        m = re.match(r"leveloffset (.+) (-?[\d.]+)$", ln)
+        if m:
+            off[m.group(1).replace(" ", "_")] = float(m.group(2))
+    tables = {}
+    for t in CORR_TABLES:
+        rows = [ln.split() for ln in dev.cmd(f"correction {t}") if ln.startswith("correction")]
+        tables[t] = [{"index": int(r[2]), "freq_hz": int(r[3]), "db": float(r[4])} for r in rows]
+    emit(args, {"level_offset_db": off, "correction_tables": tables})
+
+
+def cmd_color(dev, args):
+    if args.id is not None:
+        if args.rgb is None:
+            raise ToolError("color ID RRGGBB")
+        dev.set(f"color {args.id} 0x{int(args.rgb.lstrip('#').removeprefix('0x'), 16):06X}")
+    out = []
+    for ln in dev.cmd("color"):
+        m = re.match(r"(\d+):\s*0x([0-9a-fA-F]+)", ln)
+        if m:
+            out.append({"id": int(m.group(1)), "rgb": m.group(2).upper().zfill(6)})
+    emit(args, out)
+
+
+def cmd_selftest(dev, args):
+    dev.set(f"selftest {args.test}" + (f" {args.arg}" if args.arg is not None else ""))
+    emit(args, {"selftest": args.test, "note": "results are on the device screen (tinysa shot, about "
+                "10 s); afterwards the device stays in a test state (0 Hz near 0 dBm, attenuation 30 dB) "
+                "until it is power-cycled"})
+
+
+def cmd_reset(dev, args):
+    if not args.yes:
+        raise ToolError("reset reboots the device (unsaved settings are lost); add --yes")
+    dev.write("reset dfu" if args.dfu else "reset")
+    dev.close()
+    if args.dfu:
+        return emit(args, {"reset": "dfu", "note": "the device is in DFU mode for flashing; "
+                           "power-cycle it to leave without flashing"})
+    time.sleep(2.0)                      # the device drops off USB while it reboots
+    dev.open(wait=20.0)
+    emit(args, {"reset": True, "port": dev.port, **dev.info})
+
+
+# ---------------------------------------------------------------- touch menu
+
+def tap(dev, x, y):
+    dev.cmd(f"touch {int(x)} {int(y)}")
+    dev.cmd(f"release {int(x)} {int(y)}")
+    dev.cmd("vbat")   # runs in the sweep thread, so it returns after the UI handled the touch
+
+
+def cmd_ui(dev, args):
+    a = args.action
+    d = {"action": a}
+    if a == "open" and generator_mode(dev) != "input":
+        d["note"] = "generator mode: its menu fills the screen already"
+    elif a == "open":
+        x, y = free_point(dev)
+        tap(dev, x, y)
+        d["tapped"] = [x, y]
+    elif a == "menu":
+        items = [int(v) for v in args.values]
+        if not 1 <= len(items) <= 4 or min(items) < 1:
+            raise ToolError("ui menu takes 1 to 4 item numbers, counted from 1 at the top")
+        dev.cmd("menu " + " ".join(map(str, items)))
+        d["path"] = items
+    elif a == "text":
+        if len(args.values) != 1:
+            raise ToolError("ui text VALUE (e.g. 100M, -30, 5k)")
+        dev.cmd(f"text {args.values[0]}")
+        d["text"] = args.values[0]
+    elif a == "tap":
+        if len(args.values) != 2:
+            raise ToolError("ui tap X Y")
+        tap(dev, *map(int, args.values))
+    elif a == "close":
+        dev.cmd("menu")
+    elif a == "touchcal":
+        if not args.yes:
+            raise ToolError("touchcal replaces the touch calibration; it needs taps on the device; add --yes")
+        d["reply"] = dev.cmd("touchcal", timeout=120)
+    elif a == "touchtest":
+        dev.cmd("touchtest", timeout=600)
+    if args.shot:
+        d["file"] = save_shot(dev, args.shot)
+    emit(args, d)
+
+
+BINARY_CMDS = ("capture", "scanraw", "refresh", "touchtest", "touchcal", "dump")
+
+
+def cmd_raw(dev, args):
+    out = []
+    for c in args.commands:
+        w = c.split()
+        if w and w[0] in BINARY_CMDS:
+            raise ToolError(f"{c!r} replies in binary, streams or blocks; use the matching "
+                            "tinysa command (shot, scan, ui touchtest/touchcal)")
+        if w and (w[0] == "waitscan" or w == ["wait"]):
+            raise ToolError(f"{c!r} blocks the device shell until the sweep ends (with trigger single "
+                            "until the jog button is pressed); use tinysa single")
+        reply = dev.cmd(c, timeout=args.wait)
+        out.append({"cmd": c, "reply": reply})
+        if not args.json:
+            print("\n".join(reply))
+    if args.json:
+        print(json.dumps(out))
+
+
+# ---------------------------------------------------------------- agent interface
+
+EXAMPLES = {
+    "guide": ["tinysa guide"],
+    "commands": ["tinysa commands", "tinysa -j commands"],
+    "skill": ["tinysa skill"],
+    "find": ["tinysa find", "tinysa -j find"],
+    "info": ["tinysa -j info"],
+    "status": ["tinysa status", "tinysa -j status"],
+    "scan": ["tinysa -j scan 100M", "tinysa -j scan 88M 108M -N 1000 -q",
+             "tinysa -j scan 1M 350M -q --peaks 10 --threshold 15",
+             "tinysa -j scan 9M 100M -N 2000 -q --harmonics 10M",
+             "tinysa scan 0 350M -N 3000 -o wide.csv -q", "tinysa -j scan 100M 100M -N 500 -q"],
+    "read": ["tinysa -j read -q", "tinysa read -o trace.csv -q", "tinysa -j read --trace stored -q"],
+    "log": ["tinysa -j log 100M -d 10m -i 5 -o level.csv -q", "tinysa -j log 430M 440M -n 20 -i 1 -q"],
+    "measure": ["tinysa -j measure channel_power 100M 200k", "tinysa -j measure harmonic 10M --shot h.png",
+                "tinysa -j measure 3db_width", "tinysa -j measure snr 100M 10k", "tinysa -j measure off"],
+    "shot": ["tinysa shot screen.png", "tinysa -j shot"],
+    "set": ["tinysa -j set --start 88M --stop 108M", "tinysa -j set --center 433.92M --span 1M --rbw 10k",
+            "tinysa -j set --atten 10 --sweeptime 0.5", "tinysa -j set --rbw auto --atten auto",
+            "tinysa -j set --mode high", "tinysa -j set --cw 100M", "tinysa -j set --trigger single --trigger-level -40"],
+    "gen": ["tinysa -j gen 100M --level -30", "tinysa -j gen 100M --level -30 --on",
+            "tinysa -j gen 433.92M --out high --level 0 --on", "tinysa -j gen 10M --mod am --mod-freq 1k --on",
+            "tinysa -j gen 100M --span 10M --sweeptime 1 --on", "tinysa -j gen --off"],
+    "calout": ["tinysa -j calout 30", "tinysa -j calout off"],
+    "trace": ["tinysa -j trace", "tinysa -j trace --unit dBuV", "tinysa -j trace --ref -20 --scale 5",
+              "tinysa -j trace 1 --avg maxh", "tinysa -j trace 1 --copy 2", "tinysa -j trace 1 --values"],
+    "marker": ["tinysa -j marker", "tinysa -j marker 1 --peak", "tinysa -j marker 2 --freq 100M",
+               "tinysa -j marker 2 --delta 1", "tinysa -j marker 1 --tracking on", "tinysa -j marker --all-off"],
+    "pause": ["tinysa -j pause"],
+    "resume": ["tinysa -j resume", "tinysa -j resume --count 3"],
+    "single": ["tinysa -j single", "tinysa -j single --trigger-level -40 --timeout-s 60"],
+    "save": ["tinysa -j save 1 --yes"],
+    "recall": ["tinysa -j recall 1 --yes", "tinysa -j recall defaults --yes"],
+    "config": ["tinysa -j config save --yes", "tinysa -j config clear --yes"],
+    "serial": ["tinysa -j serial", "tinysa -j serial --baud 115200", "tinysa -j serial --baud 115200 --save --yes",
+               "tinysa -j serial --send hello --wait 500"],
+    "correction": ["tinysa -j correction", "tinysa -j correction --set low 9 349M 8.1 --yes",
+                   "tinysa -j correction --offset low -2.9 --yes"],
+    "color": ["tinysa -j color", "tinysa -j color 1 FFFFFF"],
+    "selftest": ["tinysa -j selftest", "tinysa shot selftest.png"],
+    "ui": ["tinysa -j ui open --shot m.png", "tinysa -j ui menu 9 --shot m.png",
+           "tinysa -j ui menu 3 2 && tinysa -j ui text 300M", "tinysa -j ui close", "tinysa -j ui tap 280 20"],
+    "reset": ["tinysa -j reset --yes", "tinysa -j reset --dfu --yes"],
+    "raw": ["tinysa raw help", "tinysa -j raw sweep rbw", "tinysa raw 'wait 2' --wait 10"],
+}
+
+AGENT_GUIDE = """\
+# tinysa - agent guide
+
+tinySA (basic, v0.3+) over USB: spectrum analyzer on the LOW (0-350 MHz) or HIGH (240-960 MHz)
+input, signal generator on the LOW or HIGH output, CAL reference output. Always add -j; errors
+are {"error": ...}, exit 1. Exact options: tinysa -j commands, or tinysa <command> -h.
+
+## First steps
+  tinysa -j find      # [] = no tinySA (a NanoVNA with the same USB ID is ignored) -> ask the user
+  tinysa -j status    # sweep, rbw_hz, attenuation, mode (input/low_output/high_output), markers ...
+
+## Measuring
+  scan 100M                       # level in dBm at one frequency
+  scan 88M 108M -N 1000 -q        # summary: peak_level/peak_hz, noise_floor, peaks[]
+  scan 9M 100M -N 2000 -q --harmonics 10M   # harmonics[] with dbc, thd_percent
+  scan 100M 100M -N 500 -q        # zero span: 500 samples at 100 MHz
+  read -q                         # what the device shows now (its unit), no changes
+  log 100M -d 10m -i 5 -o f.csv -q   # level (or peak of a range) over time
+  measure channel_power 100M 200k   # device MEASURE modes; markers[] and channel_power_dbm[]
+  shot screen.png                 # screenshot; look at the PNG
+scan uses the device settings (input, attenuation, RBW auto = 2x the point spacing unless set)
+and leaves the device sweep alone. More points = finer RBW = slower. Ctrl+C stops a scan.
+measure modes: harmonic F0 | oip3 F1 F2 | phase_noise F OFFSET | snr F BW | 3db_width |
+occupied_width VALUE | am F MODF | fm F MODF DEV | thd | channel_power F WIDTH | linear | off.
+They reset the sweep the way the device menu does. THD %, width and SNR are only drawn on the
+screen: read them with measure --shot and look at the PNG. thd needs a sweep that covers the
+harmonics (set --start 0 --stop 100M first); 3db_width of a clean carrier is the RBW filter.
+
+## Changing the device
+  set --start/--stop/--points | --center/--span | --cw F | --rbw 10k|auto | --atten 0-31|auto |
+      --sweeptime 0.5 | --accuracy normal|precise|fast|noise | --repeat N | --spur on|off |
+      --trigger auto|normal|single | --trigger-level -40 | --line -50|off | --ext-gain 20 | --mode low|high
+  trace --unit dBuV | --ref -20 --scale 5 | 1 --avg maxh | 1 --copy 2 | 2 --subtract 1 | 1 --values
+  marker 1 --peak | 2 --freq 100M | 2 --delta 1 | 1 --noise on | --all-off
+  pause | resume | single [--trigger-level -40] (one sweep, or the next triggered one, then paused)
+  gen 100M --level -30 [--out high] [--mod am|nfm|wfm|extern --mod-freq 1k] [--span 10M] --on
+  gen --off   (back to the analyzer)  ;  calout 30|15|10|4|3|2|1|off   (CAL output, MHz)
+  serial [--baud N] [--save --yes] | color | save/recall N --yes | recall defaults --yes
+## Anything else the touch menu offers
+  ui open --shot m.png          # tap free plot space: the top menu appears; look at the PNG
+  ui menu 9 --shot m.png        # firmware 'menu': item numbers from the TOP menu, 1 = top, up to 4
+  ui menu 3 2 ; ui text 300M    # a keypad item, then its value (units G M k m u allowed)
+  ui close | ui tap X Y
+  Top menu: 1 PAUSE, 2 PRESET, 3 FREQUENCY, 4 LEVEL, 5 TRACE, 6 DISPLAY, 7 MARKER, 8 MEASURE,
+  9 CONFIG, 10 MODE. FREQUENCY: 1 START 2 STOP 3 CENTER 4 SPAN 5 ZERO SPAN 6 RBW.
+  CONFIG: 1 TOUCH, 2 SELF TEST, 3 LEVEL CAL, 4 VERSION, 5 SPUR REMOVAL, 6 SAMPLE REP, 7 DFU, 8 MORE.
+
+## Gotchas
+  - Input above 350 MHz needs set --mode high (HIGH connector). The LOW input shows its own LO at
+    0 Hz (about -30 dBm) with a skirt to about 2 MHz: not a signal.
+  - A mode change (set --mode, gen, gen --off) resets the device settings to that mode's defaults.
+  - Levels are only as good as the level calibration (CONFIG > LEVEL CAL, CAL output to LOW input).
+  - 100M = MHz; lowercase m is milli and is rejected.
+  - measure and recall change the sweep; status before and set afterwards to restore it.
+  - single --trigger-level waits for the level; on timeout it pauses the device. Trigger single
+    is one-shot (the firmware sets it to "done"); set --trigger auto to sweep normally again.
+  - "shell is stuck in a command": ask the user to press the jog button (or power-cycle).
+  - selftest (CAL output to LOW input) shows 12 results on screen, then leaves the device in a
+    test state that neither touch nor recall defaults clears: ask the user to power-cycle it.
+
+## Safety (do not skip)
+  - Max input: +10 dBm on LOW, +20 dBm on HIGH (tinySA spec), no DC. Use an attenuator for
+    transmitters.
+  - gen --on and calout energise outputs: only when the user asked; gen --off afterwards.
+  - Need --yes and an explicit request: save, recall, config save/clear, serial --save,
+    correction --set/--reset/--offset, set --if-freq/--ref-freq/--vbat-offset/--zero,
+    ui touchcal, reset. config clear erases the level and touch calibration.
+"""
+
+SKILL_DESCRIPTION = (
+    "Controls the user's tinySA spectrum analyzer and signal generator over USB with the "
+    "`tinysa` CLI: spectrum scans with peaks, noise floor, harmonics/THD, zero span, level at a "
+    "frequency, logging, the device MEASURE modes (channel power, SNR, OIP3, phase noise, AM/FM, "
+    "occupied bandwidth), RF signal generator with AM/FM and sweep, CAL output, markers, traces, "
+    "screenshots, every setting including the touch menu, level correction. Use when the user "
+    "asks to look at a spectrum, find or measure a signal, check a transmitter, oscillator, "
+    "harmonics or interference, generate an RF test signal, or mentions tinysa, tinySA, "
+    "spectrum analyzer, dBm, RBW or signal generator."
+)
+
+
+def skill_markdown(prog=TOOL):
+    return f"""---
+name: {prog}
+description: {json.dumps(SKILL_DESCRIPTION)}
+---
+
+# {prog}
+
+`{prog}` is installed on PATH. It drives a tinySA spectrum analyzer / signal generator.
+
+1. **Before the first use in a session, run `{prog} guide`** and follow it (workflows, JSON
+   fields, gotchas, safety).
+2. Always pass `-j` and parse the JSON. Exit code 1 prints `{{"error": "..."}}`; read it.
+3. `{prog} -j find` returning `[]` means the device is not connected: ask the user.
+4. Exact options: `{prog} -j commands`, or `{prog} <command> -h` (with examples).
+
+Most common:
+```
+{prog} -j status
+{prog} -j scan 88M 108M -N 1000 -q       # peaks and noise floor
+{prog} -j scan 100M                      # level at one frequency
+{prog} -j scan 9M 100M -N 2000 -q --harmonics 10M
+{prog} -j measure channel_power 100M 200k
+{prog} -j gen 100M --level -30 --on      # signal generator (energises the output)
+{prog} -j ui open --shot m.png           # drive the touch menu for anything else
+{prog} shot screen.png                   # screenshot; look at the PNG
+```
+
+Safety: max input +10 dBm (LOW) / +20 dBm (HIGH), no DC. `gen --on` and `calout` energise
+outputs; flash writes, calibration changes and reboots need `--yes`; use them only when the
+user asked.
+README: {os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")}
+"""
+
+
+def cmd_skill(args, parser):
+    md = skill_markdown(parser.prog)
+    if args.json:
+        print(json.dumps({"skill": md}))
+    else:
+        print(md, end="")
+
+
+def describe_parser(p):
+    """argparse -> JSON-able description of every command and option (for agents)."""
+    def actions(parser):
+        out = []
+        for a in parser._actions:
+            if isinstance(a, (argparse._HelpAction, argparse._SubParsersAction)):
+                continue
+            out.append({k: v for k, v in {
+                "flags": a.option_strings or None,
+                "name": a.dest if not a.option_strings else None,
+                "help": a.help,
+                "choices": list(a.choices) if a.choices else None,
+                "default": a.default if a.default not in (None, False, argparse.SUPPRESS) else None,
+                "required": True if a.required else None,
+                "takes_value": a.nargs != 0 if a.option_strings else None,
+                "nargs": a.nargs if a.nargs not in (None, 0) else None,
+            }.items() if v is not None})
+        return out
+    sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+    return {"tool": p.prog, "summary": p.description, "global_options": actions(p),
+            "commands": [{"command": n, "help": s.description, "options": actions(s),
+                          "examples": EXAMPLES.get(n, [])} for n, s in sub.choices.items()],
+            "json_flag": "-j", "guide": f"{p.prog} guide"}
+
+
+def cmd_guide(args, parser):
+    if args.json:
+        print(json.dumps({"guide": AGENT_GUIDE}))
+    else:
+        print(AGENT_GUIDE, end="")
+
+
+def cmd_commands(args, parser):
+    d = describe_parser(parser)
+    if args.json:
+        print(json.dumps(d))
+        return
+    for c in d["commands"]:
+        print(f"{c['command']:<11} {c['help']}")
+        for e in c["examples"][:2]:
+            print(f"{'':<11}   $ {e}")
+
+
+# ---------------------------------------------------------------- CLI
+
+def build_parser():
+    doc = __doc__.split("\n\n")
+    p = argparse.ArgumentParser(prog=TOOL, description=doc[0], epilog="\n\n".join(doc[1:]),
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-j", "--json", action="store_true", help="JSON output (one object per line)")
+    p.add_argument("-p", "--port", help=f"serial port (default: auto-detect; env {ENV_PORT})")
+    p.add_argument("-v", "--verbose", action="store_true", help="print device traffic to stderr")
+    p.add_argument("--timeout", type=float, default=3.0, help="reply timeout in seconds")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    def sp(name, help_):
+        ex = EXAMPLES.get(name)
+        return sub.add_parser(name, help=help_, description=help_,
+                              epilog=("examples:\n" + "\n".join(f"  {e}" for e in ex)) if ex else None,
+                              formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    sp("guide", "manual for AI agents: workflows, JSON fields, gotchas, safety")
+    sp("commands", "every command with examples (-j: machine-readable spec)")
+    sp("skill", "print the Claude Code SKILL.md for this tool")
+    sp("find", "list tinySA serial ports (no connection needed)")
+    sp("info", "model, firmware version, build, platform")
+    sp("status", "sweep, RBW, attenuation, mode, traces, markers, battery, IF, reference, UART")
+
+    def sweep_opts(s, points_help):
+        s.add_argument("start", type=freq, help="start frequency (or the only one), e.g. 88M")
+        s.add_argument("stop", type=freq, nargs="?", help="stop frequency (omit for one frequency)")
+        s.add_argument("-N", "--points", type=int, help=points_help)
+
+    def report_opts(s):
+        s.add_argument("-o", "--output", help="write freq_hz,level to this CSV file (replaced)")
+        s.add_argument("-q", "--quiet", action="store_true", help="print only the summary")
+        s.add_argument("--peaks", type=int, default=5, help="how many peaks to list (default 5)")
+        s.add_argument("--threshold", type=float, default=10.0,
+                       help="peak height above the noise floor in dB (default 10)")
+
+    s = sp("scan", "measure levels in dBm over a range, at one frequency, or as zero span (start = stop, -N samples)")
+    sweep_opts(s, f"points (default 290 for a range, 1 for one frequency; up to {SCAN_MAX})")
+    report_opts(s)
+    s.add_argument("--harmonics", type=freq, help="list the harmonics of this fundamental and the THD")
+    s = sp("read", "read the trace the device shows now, in its unit, without changing anything")
+    s.add_argument("--trace", choices=["measured", "stored", "raw"], default="measured",
+                   help="which data: measured (default), stored, raw (before averaging)")
+    report_opts(s)
+    s = sp("log", "scan repeatedly: peak level, its frequency and the noise floor per row")
+    sweep_opts(s, "points per scan for a range (default 290)")
+    s.add_argument("-i", "--interval", type=duration, default=1.0, help="seconds between scans (default 1)")
+    s.add_argument("-d", "--duration", type=duration, help="stop after this time (30s, 10m, 2h)")
+    s.add_argument("-n", "--count", type=int, help="stop after this many rows")
+    s.add_argument("-o", "--output", help="append rows to this CSV file")
+    s.add_argument("-q", "--quiet", action="store_true", help="print only the summary")
+    s = sp("measure", "run a device MEASURE mode and read its markers (and channel power)")
+    s.add_argument("mode", choices=list(MEASURES))
+    s.add_argument("values", nargs="*", help="the values the mode asks for, e.g. 100M 200k")
+    s.add_argument("--sweeps", type=int, default=5,
+                   help="sweeps before reading (default 5: the modes average 4 and move the markers)")
+    s.add_argument("--shot", help="save a screenshot with the result")
+    s = sp("shot", "save a screenshot of the display as PNG")
+    s.add_argument("output", nargs="?", help="PNG file (default tinysa-<time>.png)")
+
+    s = sp("set", "change analyzer settings and print the status")
+    s.add_argument("--start", type=freq)
+    s.add_argument("--stop", type=freq)
+    s.add_argument("--points", type=int, help=f"display sweep points, 2..{POINTS_MAX}")
+    s.add_argument("--center", type=freq)
+    s.add_argument("--span", type=freq)
+    s.add_argument("--cw", type=freq, help="zero span at this frequency")
+    s.add_argument("--rbw", type=auto_or(si), help="resolution bandwidth in Hz (2.6k..600k) or auto")
+    s.add_argument("--atten", type=auto_or(si), help="input attenuation 0..31 dB or auto")
+    s.add_argument("--sweeptime", type=si, help="sweep time in seconds (up to 60; 0 = as fast as the settings allow)")
+    s.add_argument("--accuracy", choices=["normal", "precise", "fast", "noise"], help="sweep speed vs accuracy")
+    s.add_argument("--repeat", type=int, help="samples averaged per point (1..10000)")
+    s.add_argument("--spur", type=on_off, help="spur removal")
+    s.add_argument("--trigger", choices=["auto", "normal", "single"])
+    s.add_argument("--trigger-level", type=float, help="trigger level in the trace unit")
+    s.add_argument("--line", help="horizontal line at this level, or off")
+    s.add_argument("--ext-gain", type=float, help="external gain (+) or attenuation (-) in dB")
+    s.add_argument("--mode", choices=["low", "high"], help="analyzer input: LOW 0-350 MHz, HIGH 240-960 MHz")
+    s.add_argument("--deviceid", type=int, help="user device number")
+    s.add_argument("--if-freq", type=freq, help="first IF, 433.8M +-5M or 0 = auto (needs --yes)")
+    s.add_argument("--ref-freq", type=freq, help="measured frequency of the 10 MHz reference (needs --yes)")
+    s.add_argument("--vbat-offset", type=int, help="battery reading offset in mV (needs --yes)")
+    s.add_argument("--zero", type=int, help="scanraw zero level, 128 on the basic (needs --yes)")
+    s.add_argument("--yes", action="store_true", help="confirm the hardware tuning options")
+
+    s = sp("gen", "signal generator on the LOW or HIGH output (energises it only with --on)")
+    s.add_argument("freq", type=freq, nargs="?", help="output frequency (center of a sweep)")
+    s.add_argument("--out", choices=["low", "high"], default="low",
+                   help="LOW: -76..-6 dBm, HIGH: -38..+13 dBm (default low)")
+    s.add_argument("--level", type=float, help="output level in dBm")
+    s.add_argument("--span", type=freq, help="sweep the output over this span")
+    s.add_argument("--sweeptime", type=si, help="time of one output sweep in seconds")
+    s.add_argument("--level-change", type=float, help="level sweep in dB over the sweep")
+    s.add_argument("--mod", choices=["off", "am", "nfm", "wfm", "extern"], help="modulation")
+    s.add_argument("--mod-freq", type=si, help="modulation frequency in Hz (100..6000)")
+    s.add_argument("--on", action="store_true", help="switch the output on")
+    s.add_argument("--off", action="store_true", help="output off and back to the analyzer (LOW input)")
+    s = sp("calout", "CAL reference output: frequency in MHz, or off")
+    s.add_argument("mhz", choices=["off", "30", "15", "10", "4", "3", "2", "1"])
+
+    s = sp("trace", "list traces; set unit, scale, reference level, averaging; copy, freeze, subtract, view")
+    s.add_argument("trace", type=int, nargs="?", help="trace number (1 = measured)")
+    s.add_argument("--unit", choices=UNITS)
+    s.add_argument("--scale", help="per division, or auto")
+    s.add_argument("--ref", help="reference (top) level, or auto")
+    s.add_argument("--avg", choices=AVERAGES, help="averaging / hold of the trace")
+    s.add_argument("--copy", type=int, metavar="TRACE", help="copy into this trace")
+    s.add_argument("--subtract", type=int, metavar="TRACE", help="subtract this trace")
+    s.add_argument("--freeze", type=on_off)
+    s.add_argument("--view", type=on_off, help="show or hide the trace")
+    s.add_argument("--values", action="store_true", help="print the trace values")
+    s = sp("marker", "list markers; move, peak search, delta, noise, tracking, show, hide")
+    s.add_argument("marker", type=int, nargs="?")
+    s.add_argument("--freq", type=freq)
+    s.add_argument("--index", type=int, help="point index")
+    s.add_argument("--peak", action="store_true", help="move to the highest point")
+    s.add_argument("--delta", help="delta to this marker number, or off")
+    s.add_argument("--noise", type=on_off, help="read noise density (dBm/Hz)")
+    s.add_argument("--tracking", type=on_off, help="follow the peak every sweep")
+    s.add_argument("--average", type=on_off, help="average the marker value")
+    s.add_argument("--trace", type=int, help="trace the marker reads")
+    s.add_argument("--on", action="store_true")
+    s.add_argument("--off", action="store_true")
+    s.add_argument("--all-off", action="store_true", help="hide all markers")
+    sp("pause", "stop the continuous sweep")
+    s = sp("resume", "restart the continuous sweep")
+    s.add_argument("--count", type=int, help="sweep this many times, then pause")
+    s = sp("single", "run one sweep (with trigger single: wait for the trigger), then pause")
+    s.add_argument("--count", type=int, default=1, help="sweeps (default 1)")
+    s.add_argument("--trigger-level", type=float,
+                   help="arm trigger single at this level (trace unit) and wait for it")
+    s.add_argument("--timeout-s", type=float, default=60.0, help="give up after this many seconds")
+    s = sp("save", "store the current settings in flash slot 0..4 (needs --yes)")
+    s.add_argument("slot", type=int)
+    s.add_argument("--yes", action="store_true")
+    s = sp("recall", "load settings from slot 0..4, or the defaults (needs --yes)")
+    s.add_argument("slot", help="0..4 or defaults")
+    s.add_argument("--yes", action="store_true")
+    s = sp("config", "save the configuration to flash, or clear it (needs --yes)")
+    s.add_argument("action", choices=["save", "clear"])
+    s.add_argument("--yes", action="store_true")
+    s = sp("serial", "serial header (UART): show or set baud, save it, send text and read the reply")
+    s.add_argument("--baud", type=int)
+    s.add_argument("--save", action="store_true", help="write the configuration to flash (needs --yes)")
+    s.add_argument("--send", help="text to send on the UART")
+    s.add_argument("--wait", type=int, default=200, help="ms to wait for the reply (default 200)")
+    s.add_argument("--yes", action="store_true")
+    s = sp("correction", "level offsets and frequency correction tables; change them with --yes")
+    s.add_argument("--set", nargs=4, metavar=("TABLE", "INDEX", "FREQ", "DB"),
+                   help="set one point of table low|high|out|out_high")
+    s.add_argument("--reset", choices=CORR_TABLES, help="set every value of a table to 0 dB")
+    s.add_argument("--offset", nargs=2, metavar=("MODE", "DB"),
+                   help="level offset of low|high|switch|receive_switch|low_output|high_output")
+    s.add_argument("--yes", action="store_true")
+    s = sp("color", "list the display palette; set one color")
+    s.add_argument("id", type=int, nargs="?")
+    s.add_argument("rgb", nargs="?", help="RRGGBB")
+    s = sp("selftest", "start the device self test (CAL output connected to the LOW input)")
+    s.add_argument("test", type=int, nargs="?", default=0, help="0 = the menu's SELF TEST (default)")
+    s.add_argument("arg", type=int, nargs="?")
+    s = sp("ui", "touch menu: open, menu ITEMS, text VALUE, tap X Y, close, touchcal, touchtest")
+    s.add_argument("action", choices=["open", "menu", "text", "tap", "close", "touchcal", "touchtest"])
+    s.add_argument("values", nargs="*")
+    s.add_argument("--shot", help="save a screenshot after the action")
+    s.add_argument("--yes", action="store_true", help="confirm touchcal")
+    s = sp("reset", "reboot the device (or enter DFU mode for flashing)")
+    s.add_argument("--dfu", action="store_true", help="reboot into the DFU bootloader")
+    s.add_argument("--yes", action="store_true", help="confirm the reboot")
+    s = sp("raw", "send text shell commands and print the replies (see 'raw help')")
+    s.add_argument("commands", nargs="+")
+    s.add_argument("--wait", type=float, help="reply timeout in seconds")
+    return p
+
+
+COMMANDS = {"info": cmd_info, "status": cmd_status, "scan": cmd_scan, "read": cmd_read, "log": cmd_log,
+            "measure": cmd_measure, "shot": cmd_shot, "set": cmd_set, "gen": cmd_gen, "calout": cmd_calout,
+            "trace": cmd_trace, "marker": cmd_marker, "pause": cmd_pause, "resume": cmd_resume,
+            "single": cmd_single, "save": cmd_save, "recall": cmd_recall, "config": cmd_config,
+            "serial": cmd_serial, "correction": cmd_correction, "color": cmd_color,
+            "selftest": cmd_selftest, "ui": cmd_ui, "reset": cmd_reset, "raw": cmd_raw}
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd in ("guide", "commands", "skill"):
+        {"guide": cmd_guide, "commands": cmd_commands, "skill": cmd_skill}[args.cmd](args, parser)
+        return 0
+    if args.cmd == "find":
+        cmd_find(args)
+        return 0
+    dev = None
+    try:
+        dev = Device(args.port, timeout=args.timeout, verbose=args.verbose)
+        return COMMANDS[args.cmd](dev, args) or 0
+    except (ToolError, serial.SerialException, OSError) as e:
+        msg = str(e) if isinstance(e, ToolError) else f"device link lost: {e}"
+        if args.json:
+            print(json.dumps({"error": msg}))
+        else:
+            print(f"{TOOL}: {msg}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if dev:
+            dev.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
