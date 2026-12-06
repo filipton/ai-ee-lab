@@ -43,6 +43,12 @@ Behavior:
   reads it. The reply is the same frame with that character replaced by the level read back from
   the pad (`0` or `1`). Other `<!` frames are dropped. kq pads with `00000002`: through a plain
   adapter the supply ignores such a frame (lowercase function, address 002).
+- `<!pBBBBBBPxx>` starts raw mode: the UART runs at baud `BBBBBB` with parity `P` (`N`, `E`,
+  `O`), every host byte goes to it unfiltered and every received byte to the host, error bytes
+  included. The reply is the frame with the baud the UART really runs at (`<!p004799E00>` for
+  4800). Raw mode ends when the host drops DTR or sets a line coding, which every program does
+  when it opens the port, so the next `kq` finds the frame filter at 9600 again. Raw bytes at
+  other rates lock up the supply's UART until a mains power cycle. For probing a bootloader.
 - Setting the port to 1200 baud reboots the XIAO into its USB bootloader (`RPI-RP2`).
 - Bytes from the supply reach the host only while a program has the port open (DTR set), so
   `kq` never reads stale frames.
@@ -159,6 +165,13 @@ nobody at the panel:
   released by kq's address-002 nudge.
 - Byte timing through the bridge: replies complete 26-32 ms after the request is written, and
   bytes arrive 1.04 ms apart (9600 baud), so the bridge passes them on as they come.
+- Raw mode (2026-12-06): the reply gives the real rate (1199, 2400, 4799, 9600, 19199); at 9600
+  8N1 a frame passes unfiltered and gets its reply; after the port is closed `kq info` works
+  through the frame filter again.
+- Bootloader probe with raw mode (2026-12-06): `0x7F` sent every 8 ms from before mains on
+  (through `lab power`) until 6 s after, at 1200 8N1, 2400 8N1/8E1, 4800 8E1, 9600 8N1/8E1 and
+  19200 8E1. The MCU sent nothing back (only the 0x00 of the power-down break), so no STC ISP
+  ROM answers on this UART; the MCU type is still unknown.
 - First builds that failed:
   - A divider (4.7 kΩ to the "5V" pin, 10 kΩ to GND). That pin is 3.3 V, so PSU RX idled at
     about 2.2 V and the supply never answered.

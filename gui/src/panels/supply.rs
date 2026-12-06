@@ -238,7 +238,7 @@ impl Render for SupplyPanel {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(caption("Setpoints (V, A; 500mV works). Apply switches the output on: this supply drives it on any set."))
+                            .child(caption("Setpoints (V, A; 500mV works). With the output off a new voltage reaches the output for about 0.1 s."))
                             .child(
                                 div()
                                     .flex()
