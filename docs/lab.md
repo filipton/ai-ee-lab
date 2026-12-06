@@ -85,6 +85,7 @@ to = "psu.ttl"
 name = "KQ UART Bridge (XIAO RP2040, 2x PC817)"
 usb = [{ vid = 0xaee1, pid = 0x0001 }]
 tool = "kq"                      # the tool that talks through it
+isolated = [["host", "target"]]  # lab check reports a path that joins them
 
 [ports.usb]
 kind = "usb"
@@ -132,7 +133,7 @@ state = "builtin"                # state, and power in W when sensor.<name>_powe
 # components/zt703s.toml (excerpt)
 usb = [{ vid = 0x0483, pid = 0x572a, manufacturer = "OpenOSC" }]
 tool = "zt"
-ground_ties = [["usb", "probe"]]     # while USB is plugged in
+ground_ties = [{ domains = ["host", "probe"], when = "usb-connected" }]
 
 [ports.ch1]
 kind = "probe"
@@ -149,11 +150,11 @@ method = "openosc-usb"           # MMEM:UPL, SYST:REC:INST
 | `lab status` | Every component: connected, disconnected, or not detectable (passive, network); for things behind another (the supply behind the bridge) whether they answer. `-j` for agents |
 | `lab detect` | Scans USB, matches devices to types, lists unknown ones; `--write` adds them to `lab.toml` |
 | `lab show [NAME]` | The wiring for agents: components, ports, wires (permanent and temporary) and ground domains as text or JSON. Answers "what is wired to `psu.out`?" and "how does mains reach `psu`?" |
-| `lab check` | Validates the file; reports ground links across intended isolation, mains ports, outputs with something wired to them |
+| `lab check` | Ground nets through wires, type ties and USB; reports isolation bypassed, ground loops through two USB cables, probes on mains, mismatched ports, literal secrets, serial-less adapters |
 | `lab run NAME ARGS...` | Runs the component's tool against that device: `lab run psu read` -> `kq -p /dev/ttyACM0 read` |
 | `lab power NAME on\|off\|cycle --yes` | Follows `NAME.mains` upstream to the nearest switch (relay, then plug) and uses it |
 | `lab update NAME [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has) |
-| `lab wire add A B` / `lab wire clear` | Temporary wires for this session |
+| `lab wire add A B` / `rm` / `list` / `clear` | Temporary wires for this session |
 | `lab install` | Builds tools that need it, links them, adds a command per component (below), writes a bench skill (components, wiring, what is connected, which commands to use) |
 
 `lab status` is the first thing an agent runs. Example:
@@ -303,14 +304,15 @@ a bench file can be committed safely.
 - `power`, `update` and anything that energizes need `--yes`, as in the tools.
 - Before `power on` or an output on: list what is wired (permanent and temporary) to the output
   and to the mains path.
-- `check` warns when a wire joins two ground domains a type marks as isolated, and when a
-  `probe` port is on a `mains` net.
+- `check` warns when a path (wires, ties, the computer through USB) joins two ground domains a
+  type marks as isolated, and reports a `probe` port on `mains` (an error while the probe's
+  ground is the computer's).
 
 ## Migration
 
 1. `lab` with `status`, `detect`, `show`, `run`, and types for kq, kq-bridge, ch340, zt,
    nanovna, tinysa, ha-switch. The `identify` fields in CONVENTIONS.md and in each tool's `info`.
-2. Ground domains and `check`; `wire add/clear`.
+2. Ground domains and `check`; `wire add/rm/list/clear`. (done)
 3. `power` through the wiring, the `ha-switch` driver, `kq relay`; then `kq power` is removed.
 4. `install`: builds, per-component commands with the clash check, the bench skill.
 5. `update` (kq-bridge first, then OpenOSC).

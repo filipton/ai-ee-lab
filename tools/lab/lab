@@ -10,6 +10,8 @@ Examples
   lab detect                       USB devices matched to component types, new ones marked
   lab show                         components, ports and wires
   lab show psu                     what each port of psu is wired to
+  lab check                        ground nets, isolation bypassed, ground loops, probes on mains
+  lab wire add meter.ch1 psu.out   a probe clipped on for this session
   lab run psu -j read              kq -p <psu's port> -j read
 
 AI agents: start with 'lab guide' (workflows, JSON fields, safety) and 'lab -j commands'
@@ -37,8 +39,9 @@ REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__))
 TYPES_DIR = os.path.join(REPO, "components")
 BENCH_DIR = os.path.join(REPO, "benches")
 ENV_FILE = os.path.join(REPO, ".env")
-STATE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
-                          "ai-ee-lab", "devices.json")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "ai-ee-lab")
+STATE_FILE = os.path.join(STATE_DIR, "devices.json")
+WIRES_FILE = os.path.join(STATE_DIR, "wires.json")   # temporary wires, per bench file
 BY_ID = "/dev/serial/by-id"
 TOOL_TIMEOUT = 15   # s: longest a tool's identify may take (a supply answers in under 1 s)
 
@@ -55,6 +58,20 @@ def emit(args, data, text=None):
 
 
 # ---------------------------------------------------------------- bench file and types
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f, indent=1)
+
 
 def load_env():
     env = {}
@@ -116,7 +133,7 @@ class Bench:
         with open(self.path, "rb") as f:
             raw = tomllib.load(f)
         self.types = load_types()
-        self.wires = raw.pop("wire", [])
+        self.wires = [{**w, "temporary": False} for w in raw.pop("wire", [])]
         self.components = raw
         for name, c in raw.items():
             if not isinstance(c, dict) or "type" not in c:
@@ -125,7 +142,27 @@ class Bench:
                 raise ToolError(f"{self.path}: [{name}] has type {c['type']!r}; known: {', '.join(self.types)}")
         for w in self.wires:
             for end in ("from", "to"):
-                self.port(w.get(end, ""), f"wire {w}")
+                self.port(w.get(end, ""), f"wire {w['from']} - {w['to']}")
+        temp = [{**w, "temporary": True} for w in load_json(WIRES_FILE).get(os.path.abspath(self.path), [])]
+        self.temp = [w for w in temp if self.valid_ref(w["from"]) and self.valid_ref(w["to"])]
+        self.stale = [w for w in temp if w not in self.temp]   # ends renamed in the bench file since
+        self.wires += self.temp
+
+    def valid_ref(self, ref):
+        name, port = split_port(ref)
+        return name in self.components and port in self.type(name).get("ports", {})
+
+    def save_temp(self):
+        d = load_json(WIRES_FILE)
+        d[os.path.abspath(self.path)] = [{k: v for k, v in w.items() if k != "temporary"}
+                                         for w in self.temp + self.stale]
+        save_json(WIRES_FILE, d)
+
+    def ground(self, ref):
+        """'psu.ttl' -> 'psu:out' (the component's ground domain the port sits on), or None."""
+        name, port = split_port(ref)
+        g = self.type(name).get("ports", {}).get(port, {}).get("ground")
+        return f"{name}:{g}" if g else None
 
     def type(self, name):
         return self.types[self.components[name]["type"]]
@@ -289,18 +326,156 @@ def resolve(bench, name, devices, probe=True):
     return d
 
 
-def load_state():
-    try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+
+# ---------------------------------------------------------------- ground nets
+
+SECRET_KEYS = re.compile(r"token|password|passwd|secret|api_?key", re.I)
+PC = "pc"   # the computer's ground, shared by every USB host port
 
 
-def save_state(state):
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
+def usb_present(bench, devices, assume_connected):
+    """Names of the components whose USB ground is tied to the computer right now."""
+    out = set()
+    for n in bench.components:
+        if "usb" not in bench.type(n) or not bench.ground(f"{n}.usb"):
+            continue
+        if assume_connected or find_usb(bench, n, devices)["state"] == "connected":
+            out.add(n)
+    return out
+
+
+def ground_graph(bench, present):
+    """Edges between ground domains: [(a, b, why)]. why is a wire, a type's tie or a USB link."""
+    edges = []
+    for n in bench.components:
+        for tie in bench.type(n).get("ground_ties", []):
+            if tie.get("when") == "usb-connected" and n not in present:
+                continue
+            a, b = tie["domains"]
+            edges.append((f"{n}:{a}", f"{n}:{b}", f"{n} ties {a} and {b}"
+                          + (" while USB is connected" if tie.get("when") else "")))
+    for w in bench.wires:
+        a, b = bench.ground(w["from"]), bench.ground(w["to"])
+        if a and b and a != b:
+            edges.append((a, b, ("temporary wire " if w["temporary"] else "wire ") + f"{w['from']} - {w['to']}"))
+    return edges
+
+
+def nets(nodes, edges):
+    """Connected groups of ground domains: {domain: net index}."""
+    adj = {x: set() for x in nodes}
+    for a, b, _ in edges:
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+    net, out = 0, {}
+    for start in adj:
+        if start in out:
+            continue
+        todo = [start]
+        while todo:
+            x = todo.pop()
+            if x not in out:
+                out[x] = net
+                todo.extend(adj[x])
+        net += 1
+    return out
+
+
+def ground_path(edges, a, b):
+    """The edges that join domain a to domain b, as their descriptions (breadth first: shortest)."""
+    adj = {}
+    for x, y, why in edges:
+        adj.setdefault(x, []).append((y, why))
+        adj.setdefault(y, []).append((x, why))
+    prev, todo = {a: None}, [a]
+    while todo:
+        x = todo.pop(0)
+        if x == b:
+            break
+        for y, why in adj.get(x, []):
+            if y not in prev:
+                prev[y] = (x, why)
+                todo.append(y)
+    path = []
+    while prev.get(b):
+        b, why = prev[b]
+        path.append(why)
+    return path[::-1]
+
+
+def check_bench(bench, present):
+    issues = []
+
+    def issue(level, code, message, path=None):
+        issues.append({k: v for k, v in {"level": level, "code": code, "message": message, "path": path}.items()
+                       if v is not None})
+
+    ports = {f"{n}.{p}": spec for n in bench.components for p, spec in bench.type(n).get("ports", {}).items()}
+    domains = sorted({bench.ground(r) for r in ports if bench.ground(r)})
+    edges = ground_graph(bench, present)
+    local = nets(domains, edges)   # without the computer: what the wires and ties join
+    full_edges = edges + [(bench.ground(f"{n}.usb"), PC, f"{n} on USB") for n in sorted(present)]
+    full = nets(domains, full_edges)
+
+    for n in bench.components:
+        for a, b in bench.type(n).get("isolated", []):
+            if full[f"{n}:{a}"] == full[f"{n}:{b}"]:
+                issue("warning", "isolation-bypassed", f"{n} keeps its {a} and {b} grounds apart, "
+                      "but they are joined outside it", ground_path(full_edges, f"{n}:{a}", f"{n}:{b}"))
+
+    out_nets = []
+    for i in sorted(set(local.values())):
+        members = [d for d in domains if local[d] == i]
+        on_pc = [n for n in sorted(present) if local.get(bench.ground(f"{n}.usb")) == i]
+        net_ports = [r for r in ports if bench.ground(r) in members]
+        out_nets.append({"ports": net_ports, "pc_through": on_pc})
+        if len(on_pc) >= 2:
+            a, b = (bench.ground(f"{n}.usb") for n in on_pc[:2])
+            issue("warning", "ground-loop", f"{', '.join(on_pc)} each tie this net to the computer's ground "
+                  "through USB: the wires and their USB cables form a ground loop", ground_path(edges, a, b))
+        elif on_pc and len({r.split(".")[0] for r in net_ports}) > 1:
+            issue("info", "pc-ground", f"{', '.join(r for r in net_ports if not r.startswith(on_pc[0] + '.'))} "
+                  f"at the computer's ground through {on_pc[0]} (USB)")
+
+    for w in bench.wires:
+        a, b = ports[w["from"]], ports[w["to"]]
+        where = f"{w['from']} - {w['to']}"
+        kinds = {a.get("kind"), b.get("kind")}
+        if "probe" in kinds and "mains" in kinds:
+            probe = w["from"] if a.get("kind") == "probe" else w["to"]
+            tied = PC in full and full.get(bench.ground(probe)) == full[PC]
+            issue("error" if tied else "warning", "probe-on-mains",
+                  f"{where}: a probe on mains" + (", and its ground is the computer's ground through USB"
+                                                    if tied else ": check the meter's CAT rating"))
+        elif len(kinds) > 1 and "probe" not in kinds:
+            issue("warning", "kind-mismatch", f"{where}: {a.get('kind')} wired to {b.get('kind')}")
+        if a.get("dir") == "out" and b.get("dir") == "out":
+            issue("warning", "outputs-joined", f"{where}: two outputs wired together")
+    for w in bench.stale:
+        issue("warning", "stale-wire", f"temporary wire {w['from']} - {w['to']}: a port no longer exists "
+              f"(lab wire rm {w['from']} {w['to']})")
+
+    for n, c in bench.components.items():
+        for k, v in c.items():
+            if isinstance(v, str) and "${" not in v and (SECRET_KEYS.search(k) or v.startswith("eyJ")):
+                issue("warning", "literal-secret", f"[{n}] {k} is written into the bench file: "
+                      f"use {k} = \"${{VAR}}\" with VAR in .env")
+        t = bench.type(n)
+        if "usb" in t and t.get("identify") != "wiring" and not c.get("serial") and not c.get("location"):
+            same = [m for m in bench.components if bench.components[m]["type"] == c["type"]]
+            issue("warning" if len(same) > 1 else "info", "no-serial",
+                  f"{n} is found by its USB ID alone: a second {c['type']} makes it ambiguous; "
+                  "lab detect shows its serial or USB socket")
+    serials = {}
+    for n, c in bench.components.items():
+        if c.get("serial"):
+            serials.setdefault(c["serial"], []).append(n)
+    for s_, names in serials.items():
+        if len(names) > 1:
+            issue("error", "same-serial", f"{', '.join(names)} have the same serial {s_}")
+    order = {"error": 0, "warning": 1, "info": 2}
+    issues.sort(key=lambda d: order[d["level"]])
+    return issues, out_nets
 
 
 # ---------------------------------------------------------------- commands
@@ -311,7 +486,7 @@ def cmd_status(bench, args):
     for n in names:
         if n not in bench.components:
             raise ToolError(f"no component {n!r} in {bench.path}")
-    old, new = load_state(), {}
+    old, new = load_json(STATE_FILE), {}
     out = []
     for n in names:
         try:
@@ -324,7 +499,7 @@ def cmd_status(bench, args):
             if n in old and old[n] != list(num):
                 d["replugged"] = True   # enumerated again since the last status: unplugged, reset or reflashed
         out.append({k: v for k, v in d.items() if v is not None})
-    save_state({**old, **new})
+    save_json(STATE_FILE, {**old, **new})
     text = []
     for d in out:
         extra = ", ".join(f"{k} {d[k]}" for k in ("via", "model", "firmware", "power_w") if k in d)
@@ -379,7 +554,10 @@ def cmd_show(bench, args):
         t, c = bench.type(n), bench.components[n]
         ports = []
         for p, spec in t.get("ports", {}).items():
-            ports.append({"port": p, **spec, "wired_to": bench.wired_to(f"{n}.{p}")})
+            ref = f"{n}.{p}"
+            ports.append({"port": p, **spec, "wired_to": bench.wired_to(ref),
+                          "temporary": [w["to"] if w["from"] == ref else w["from"] for w in bench.temp
+                                        if ref in (w["from"], w["to"])]})
         out.append({"name": n, "type": c["type"], "type_name": t.get("name"), "roles": t.get("roles", []),
                     "tool": t.get("tool", {}).get("name"), "note": c.get("note"),
                     "serial": c.get("serial"), "ports": ports})
@@ -389,10 +567,56 @@ def cmd_show(bench, args):
                     + (f"  - {d['note']}" if d["note"] else ""))
         for p in d["ports"]:
             text.append(f"  {p['port']:<10} {p.get('kind', ''):<9} {p.get('dir', ''):<5}"
-                        + (" -> " + ", ".join(p["wired_to"]) if p["wired_to"] else ""))
+                        + (" -> " + ", ".join(r + (" (temporary)" if r in p["temporary"] else "")
+                                              for r in p["wired_to"]) if p["wired_to"] else ""))
     emit(args, {"bench": bench.path, "components": out, "wires": bench.wires if not args.name else
                 [w for w in bench.wires if args.name in (split_port(w["from"])[0], split_port(w["to"])[0])]},
          "\n".join(text))
+
+
+def cmd_check(bench, args):
+    present = usb_present(bench, usb_devices(), args.all_connected)
+    issues, out_nets = check_bench(bench, present)
+    ok = not any(i["level"] == "error" for i in issues)
+    text = [f"{i['level']:<8}{i['message']}" + "".join(f"\n          via {p}" for p in i.get("path", []))
+            for i in issues] or ["no issues"]
+    text.append("\nground nets:")
+    for net in out_nets:
+        text.append("  " + ", ".join(net["ports"])
+                    + (f"  [computer ground through {', '.join(net['pc_through'])}]" if net["pc_through"] else ""))
+    emit(args, {"bench": bench.path, "ok": ok, "usb_connected": sorted(present), "issues": issues,
+                "nets": out_nets}, "\n".join(text))
+    return 0 if ok else 2
+
+
+def cmd_wire(bench, args):
+    if args.action in ("add", "rm"):
+        if not args.a or not args.b:
+            raise ToolError(f"lab wire {args.action} needs two ports: lab wire {args.action} meter.ch1 psu.out")
+        pair = {args.a, args.b}
+        same = [w for w in bench.temp + bench.stale if {w["from"], w["to"]} == pair]
+        if args.action == "add":
+            for ref in (args.a, args.b):
+                bench.port(ref, "lab wire add")
+            if any({w["from"], w["to"]} == pair for w in bench.wires):
+                raise ToolError(f"{args.a} - {args.b} is already wired")
+            w = {"from": args.a, "to": args.b, "temporary": True}
+            if args.note:
+                w["note"] = args.note
+            bench.temp.append(w)
+        else:
+            if not same:
+                raise ToolError(f"no temporary wire {args.a} - {args.b} (lab wire list)")
+            bench.temp = [w for w in bench.temp if w not in same]
+            bench.stale = [w for w in bench.stale if w not in same]
+    elif args.action == "clear":
+        bench.temp, bench.stale = [], []
+    if args.action != "list":
+        bench.save_temp()
+    wires = [{k: v for k, v in w.items() if k != "temporary"} for w in bench.temp + bench.stale]
+    emit(args, {"bench": bench.path, "temporary": wires},
+         "\n".join(f"{w['from']} - {w['to']}" + (f"  ({w['note']})" if w.get("note") else "") for w in wires)
+         or "no temporary wires")
 
 
 def cmd_run(bench, args):
@@ -413,6 +637,9 @@ EXAMPLES = {
     "status": ["lab status", "lab -j status", "lab -j status psu", "lab status --no-probe"],
     "detect": ["lab detect", "lab -j detect", "lab detect --write"],
     "show": ["lab show", "lab -j show", "lab show psu"],
+    "check": ["lab check", "lab -j check", "lab -j check --all-connected"],
+    "wire": ["lab wire add meter.ch1 psu.out --note 'ripple at 1 A'", "lab -j wire list",
+             "lab wire rm meter.ch1 psu.out", "lab wire clear"],
     "run": ["lab run psu -j read", "lab run meter -j dmm -f vdc", "lab run psu -j info"],
     "guide": ["lab guide"],
     "commands": ["lab commands", "lab -j commands"],
@@ -443,9 +670,31 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
          reflashed): its settings or a running log may have been reset
   detail: why, and what to do
 
+## check JSON
+  ok: false when an issue has level "error" (exit code 2)
+  issues: [{level: error|warning|info, code, message, path}]; path lists the wires, USB links
+         and type ties that join two grounds, in order
+    isolation-bypassed  an isolated adapter's two sides are joined outside it (often through
+                        the computer: a meter on USB probing the far side)
+    ground-loop         one net reaches the computer's ground through two USB cables
+    pc-ground           info: what sits at the computer's ground, and through which component
+    probe-on-mains      error while the probe's ground is the computer's ground, else warning
+    kind-mismatch, outputs-joined, stale-wire, literal-secret, no-serial, same-serial
+  nets: [{ports, pc_through}]: ports at one ground; pc_through: components that tie it to the
+         computer through USB
+  usb_connected: components counted as on USB (all of them with --all-connected)
+
+## Temporary wires
+  Probes and clips for this session: lab wire add meter.ch1 psu.out --note "ripple"; they show
+  in show (temporary) and count in check. lab wire rm A B, lab wire clear when done.
+  Kept in ~/.local/state/ai-ee-lab/wires.json until removed.
+
 ## Workflows
   "what is on the bench?"            lab -j status
   "what is connected to the supply?" lab -j show psu   (ports -> wired_to)
+  "can I probe X with the meter?"    lab wire add meter.ch1 X; lab -j check; read the issues
+                                     before the user clips on; lab wire rm after
+  "can I plug the meter into USB?"   lab -j check --all-connected
   "read the supply / the meter"      lab run psu -j read / lab run meter -j dmm
                                      (or the tool directly with the port from status)
   "I plugged in something new"       lab -j detect, then lab detect --write to add it
@@ -454,19 +703,25 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
 ## Gotchas
   - A supply has no serial of its own: it is found through the adapter wired to its ttl port.
   - Names (psu, meter) exist only in the bench file; serials identify the devices.
-  - Wires in the bench file are permanent; probes clipped on for a session are not in it.
+  - Wires in the bench file are permanent; probes clipped on for a session go in with lab wire add.
+  - The ZT-703S probe COM is the computer's ground while its USB is plugged in. Unplugged
+    (recording with zt rec) it floats: check reflects what is plugged in now.
+  - check knows only the wires it is told about: ask the user what is clipped on.
 
 ## Safety
   - lab run passes arguments to the tool unchanged: the tool's own --yes rules apply.
-  - Before anything that energizes an output, check lab -j show <name> for what is wired to it.
+  - Before anything that energizes an output, check lab -j show <name> for what is wired to it
+    and run lab -j check; do not go ahead past an error without the user.
 """
 
 SKILL_DESCRIPTION = (
     "The user's bench as components with the `lab` CLI (ai-ee-lab): which instruments, adapters "
     "and switches exist, which are connected or disconnected right now, their serials, ports and "
-    "what is permanently wired to what, and running an instrument's tool against the right device. "
-    "Use first when the user asks what is on the bench, what is connected, how something is wired, "
-    "before using several instruments together, or mentions lab, bench, components or wiring."
+    "what is permanently wired to what, ground links and ground loops through USB (lab check), "
+    "probes clipped on for a session (lab wire), and running an instrument's tool against the "
+    "right device. Use first when the user asks what is on the bench, what is connected, how "
+    "something is wired, whether probing or plugging something in makes a ground loop, before using "
+    "several instruments together, or mentions lab, bench, components, wiring or ground."
 )
 
 
@@ -490,11 +745,13 @@ Most common:
 ```
 {prog} -j status
 {prog} -j show psu
+{prog} wire add meter.ch1 psu.out && {prog} -j check
 {prog} run psu -j read
 ```
 
 Safety: `{prog} run` passes arguments to the instrument's tool unchanged; that tool's `--yes`
-rules apply. Check what is wired to an output (`{prog} -j show NAME`) before energizing it.
+rules apply. Check what is wired to an output (`{prog} -j show NAME`) and run `{prog} -j check`
+before energizing it.
 Design: {os.path.join(REPO, "docs", "lab.md")}
 """
 
@@ -544,6 +801,15 @@ def build_parser():
     s.add_argument("--write", action="store_true", help="add new devices with one matching type to the bench file")
     s = sp("show", "components, their ports and what each port is wired to")
     s.add_argument("name", nargs="?", help="one component (default: all)")
+    s = sp("check", "ground nets through wires and USB; isolation bypassed, ground loops, probes on mains, "
+                    "port kinds, literal secrets; exit 2 when there are errors")
+    s.add_argument("--all-connected", action="store_true",
+                   help="evaluate as if every USB component were plugged in (default: as it is now)")
+    s = sp("wire", "temporary wires (a probe clipped on for this session): add, rm, list, clear")
+    s.add_argument("action", choices=["add", "rm", "list", "clear"])
+    s.add_argument("a", nargs="?", help="port, e.g. meter.ch1")
+    s.add_argument("b", nargs="?", help="port, e.g. psu.out")
+    s.add_argument("--note", help="what the wire is for")
     s = sp("run", "run a component's tool against its device: lab run psu -j read")
     s.add_argument("name")
     s.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the tool")
@@ -570,8 +836,8 @@ def main(argv=None):
         return 0
     try:
         bench = Bench(load_env())
-        {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "run": cmd_run}[args.cmd](bench, args)
-        return 0
+        return {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "check": cmd_check,
+                "wire": cmd_wire, "run": cmd_run}[args.cmd](bench, args) or 0
     except (ToolError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError, OSError) as e:
         if args.json:
             print(json.dumps({"error": str(e)}))

@@ -3,6 +3,9 @@ name = "ZOYI ZT-703S scopemeter (OpenOSC)"
 roles = ["meter", "scope"]
 identify = "usb-serial"
 usb = [{ vid = 0x0483, pid = 0x572a, manufacturer = "OpenOSC" }]
+# USB is not isolated from the inputs: probe COM is the USB ground while USB is plugged in.
+# Unplugged (on battery, recording with zt rec) the inputs float.
+ground_ties = [{ domains = ["host", "probe"], when = "usb-connected" }]
 
 [tool]
 name = "zt"

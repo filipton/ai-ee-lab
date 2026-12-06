@@ -3,6 +3,8 @@
 name = "KQ UART Bridge (XIAO RP2040, 2x PC817)"
 identify = "usb-serial"
 usb = [{ vid = 0xaee1, pid = 0x0001 }]
+# The optocouplers keep these two grounds apart; lab check reports a path that joins them.
+isolated = [["host", "target"]]
 
 [ports.usb]
 kind = "usb"

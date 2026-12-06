@@ -7,7 +7,7 @@ how each is reached, and what is permanently wired to what. Design and roadmap: 
 |---|---|
 | Reads | `benches/<LAB_BENCH>.toml` (or `LAB_FILE`), component types in `components/*.toml`, `.env` |
 | Needs | Python 3.11+ (`tomllib`), pyserial |
-| Status | Step 1 of docs/lab.md: `status`, `detect`, `show`, `run` (see Tested) |
+| Status | Steps 1 and 2 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire` (see Tested) |
 
 ## Setup
 
@@ -20,7 +20,9 @@ Pick the bench in `.env` at the repo root: `LAB_BENCH=filip` (reads `benches/fil
 |---|---|
 | `lab status [NAME] [--no-probe]` | Every component: state, port, via, model, firmware, `replugged`. Runs each tool's `info` unless `--no-probe` |
 | `lab detect [--write]` | USB serial devices matched to types; `--write` appends new ones (one matching type) to the bench file |
-| `lab show [NAME]` | Components, their ports and what each port is wired to |
+| `lab show [NAME]` | Components, their ports and what each port is wired to (temporary wires marked) |
+| `lab check [--all-connected]` | Ground nets and issues (below); exit 2 when there is an error |
+| `lab wire add A B [--note TEXT]`, `rm A B`, `list`, `clear` | Temporary wires: a probe clipped on for this session |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
 
@@ -51,7 +53,11 @@ to = "psu.ttl"
 `wiring`, `driver`), `usb` IDs (with an optional `manufacturer` prefix or `product` name hint),
 `[tool]` (`name`, `args` with `{port}` / `{serial}`), `[actions]` (`identify` = the tool command
 that returns the common `info` fields), `[ports.<name>]` (`kind`, `dir`, `ground`, `provides`),
-`[update]`.
+`[update]`, and for grounds:
+- `ground` on a port: the component's ground domain it sits on (`host`, `probe`, `out`...).
+- `isolated = [["host", "target"]]`: domains the component keeps apart (the bridge's optocouplers).
+- `ground_ties = [{ domains = ["host", "probe"], when = "usb-connected" }]`: domains joined inside
+  the component; `when` makes it apply only while the component is on USB (the ZT-703S).
 
 How components are found:
 - `usb-serial`: the USB device with the type's USB ID and the bench file's `serial`.
@@ -63,6 +69,28 @@ How components are found:
 Ports are passed to tools as `/dev/serial/by-id/...` paths, which stay the same across replugs.
 `status` keeps each device's USB bus and device number in `~/.local/state/ai-ee-lab/devices.json`
 to report `replugged`.
+
+## check
+
+Ground domains are joined by wires (both ends with a `ground`), by `ground_ties`, and, for each
+component on USB, its `usb` port's domain to the computer's ground. A net is a set of ports at one
+ground. Issues, most severe first:
+
+| Code | Level | When |
+|---|---|---|
+| `probe-on-mains` | error, warning | a `probe` port wired to a `mains` port; error while the probe's ground is the computer's |
+| `same-serial` | error | two components with one serial |
+| `isolation-bypassed` | warning | the two sides of an `isolated` pair are joined, the computer included; `path` says how |
+| `ground-loop` | warning | a net reaches the computer through the USB of two or more components |
+| `kind-mismatch` | warning | a wire between different kinds (a `probe` fits any) |
+| `outputs-joined` | warning | a wire between two `dir = "out"` ports |
+| `stale-wire` | warning | a temporary wire to a port the bench file no longer has |
+| `literal-secret` | warning | a `token`/`password`/`secret`/`api_key` value, or a JWT, written into the bench file |
+| `no-serial` | info, warning | a USB component without `serial` or `location`; warning when another of its type exists |
+| `pc-ground` | info | ports at the computer's ground, and through which component |
+
+"On USB" means found now; `--all-connected` counts every USB component as plugged in.
+Temporary wires live in `~/.local/state/ai-ee-lab/wires.json`, keyed by bench file.
 
 ## status states
 
@@ -80,3 +108,13 @@ plugged in, an unset `${VAR}` (`error` for that entry only), an unknown type and
 missing component (refused with the reason); `replugged` after rebooting the bridge (1200 baud,
 `picotool reboot`), cleared on the next status. Not tested: `detect --write`, `ambiguous`,
 `mismatch`, `not answering`, nanovna and tinysa (not plugged in).
+
+`check` and `wire`, 2026-12-06, bridge1 and the meter on USB: `benches/filip.toml` gives no
+issues; with `wire add meter.ch1 psu.out`, `isolation-bypassed` for bridge1 (path through the
+meter's USB) and `pc-ground` for psu; `show psu` marks the wire temporary; `wire add` of an
+existing wire and of an unknown port refused; a temporary wire whose port was renamed reports
+`stale-wire` and is removed by `wire rm`. A scratch bench (CH340 on `psu.ttl`, meter on
+`psu.out`, NanoVNA on `psu.out`, meter ch2 on a plug's output, a literal token, a duplicate
+serial) with `--all-connected` gives `ground-loop`, `probe-on-mains` (error; warning with the
+meter not on USB), `same-serial`, `kind-mismatch`, `literal-secret` and `no-serial`, exit 2; two switch outputs wired
+together give `outputs-joined`.
