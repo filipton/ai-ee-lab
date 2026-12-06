@@ -205,7 +205,10 @@ zt scope set --mdep 16k
   as the switch starting, then reconnects.
 - Multimeter: `CONF:*` selects the function; readings come from `SYST:DMM:RES?`
   (function code, value, status, range, auto, hold, rel, sequence, timestamp).
-- Scope: settings via `ACQ:SETT?` / `ACQ:STAT?`; measurements via `WAV:SNAP` + `WAV:MEAS?`;
+- Scope: settings via `ACQ:SETT?` / `ACQ:STAT?`; measurements via `WAV:SNAP` + `WAV:MEAS?`.
+  `WAV:MEAS?` waits about 1.0 s for the acquisition in progress and answers `NAN` with error
+  -230 when it takes longer (512K points at 327 kS/s is 1.6 s per frame); `zt meas` asks again
+  until a frame is done. `ACQ:STAT?` progress is `running,frame number,points,0`.
   waveforms via `WAV:FRAM?` / `WAV:ENV?` (one binary block for all channels).
   Volts = `(byte − yorig − yref) × yinc` from the preamble.
 - Screenshots via `DISP:DATA?` (BMP block).

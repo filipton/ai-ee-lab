@@ -670,9 +670,17 @@ def scope_meas(m, ch, rec=False, fresh=True):
         # Release the frame this session holds, so RUN measures a new acquisition.
         m.command("WAV:SNAP", check=False)
     m.must(f"WAV:SOUR CHAN{ch}")
-    r = m.query(f"WAV:MEAS? {'REC' if rec else 'SCR'}", timeout=30)
-    if r.upper() == "NAN":
-        raise ZtError(f"no measurement for CH{ch}: {', '.join(m.errors()) or 'no data yet'}")
+    # WAV:MEAS? waits about 1 s for the acquisition in progress and answers NAN (-230) when it
+    # takes longer (deep memory: 512K points at 327 kS/s is 1.6 s); asking again goes on waiting.
+    record_s = (scope_settings(m).get("mdep") or 0) / (scope_status(m).get("srate") or 1e6)
+    end = time.time() + max(5.0, 2 * record_s + 1)
+    while True:
+        r = m.query(f"WAV:MEAS? {'REC' if rec else 'SCR'}", timeout=30)
+        if r.upper() != "NAN":
+            break
+        errors = m.errors()
+        if time.time() > end or not any(e.startswith("-230") for e in errors):
+            raise ZtError(f"no measurement for CH{ch}: {', '.join(errors) or 'no data yet'}")
     vals = r.split(",")
     d = {k: conv(v) for k, v in zip(MEAS_FIELDS, vals)}
     d.pop("reserved", None)
