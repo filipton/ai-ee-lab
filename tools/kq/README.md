@@ -71,8 +71,15 @@ both without the panel (lab-gui: the Clear button). Tested 2026-12-06: a cycle c
 trip (OVP 0.5 V set with `ovp`, output at 1 V) and an OCP trip (made with `M100000000`), and
 the 0.5 V OVP was off afterwards (the output came up at 4.3 V without tripping). After a cycle the
 output is off and the setpoints are the stored ones (4.3 V instead of the 1 V set over serial):
-serial `set` values are not kept, so set them again. The OCP trip made with `M100000000` read as
-status `off` (voltage decaying to 0), not `trip`; `output on` gave 0 V until the cycle.
+serial `set` values are not kept. The OCP trip made with `M100000000` read as status `off`
+(voltage decaying to 0), not `trip`; `output on` gave 0 V until the cycle.
+
+After those tests (same day, several power cycles later) `01` (set voltage) with the output off
+made the output live at the new setpoint: multimeter 1.003 V, while `02` read 0 V and `kq read`
+said `off`. Frame by frame: `09 1` nothing, `01 001000` output to 1.003 V, `03`, `09 2` no change.
+It happened right after a power cycle and again after `07`+`08`. `kq output off` ends it
+(`forced_stage_ended`). Cause not known: it looks like the stage forced on by `M`, and an `M`
+frame was sent before the cycles; whether `01` did this before that `M` frame was never measured.
 
 `kq relay` drives the relay module on the bridge's D0 pad (see `bridge/README.md`): it sends
 `<!r1...>` (energize), `<!r0...>` (release) or `<!r?...>` (read) to the bridge, which answers

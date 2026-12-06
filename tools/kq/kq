@@ -673,8 +673,7 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
   "did the protection trip?"         kq -j read -> status "trip"
   "clear the trip" / "OVP/OCP off"   lab power psu cycle --yes (mains off and on through the
                                      plug: the only way without the panel; tell the user first),
-                                     then kq -j set -V .. -I .. again (the cycle restores the
-                                     stored setpoints; the output stays off)
+                                     (the cycle restores the stored setpoints)
   "turn the supply off/on (mains)"   lab power psu off --yes / lab power psu on --yes (lab guide)
   "turn on OVP at 5 V"               kq -j ovp 5 --yes   (also: kq -j ocp 1.5 --yes)
   "keep users off the buttons"       kq -j panel lock (knobs+buttons) ... kq -j panel unlock
@@ -697,7 +696,10 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
     the protection that tripped off. Without the panel, power-cycle the mains (lab power NAME
     cycle --yes): it cleared an OVP and an OCP trip and switched off OVP set with 'ovp'. The
     supply comes back with the output off and its stored setpoints (4.3 V instead of the 1 V
-    set over serial): serial 'set' values are not kept, so set them again before output on.
+    set over serial): serial 'set' values are not kept.
+  - Seen after an M frame and several power cycles: 'set' with the output off made the output
+    live at the new voltage while readings said 0 V / off (multimeter 1.003 V). Cause not known
+    (tools/kq/README.md). Check the output with a meter after 'set'; 'output off' ends it.
   - An OCP trip made with M100000000 while the output was on read as status "off" (voltage
     decaying to 0), not "trip"; 'output on' then gave 0 V until a power cycle. One OVP trip reset the voltage setpoint to 0,
     one made with ovp/R kept it: check before 'output on'.

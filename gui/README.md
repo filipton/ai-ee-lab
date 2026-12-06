@@ -25,8 +25,8 @@ cargo test -p lab-gui
 - Supply (kq): voltage, current, power, output state and CV/CC from `log -i 0.5`; voltage and
   current over the last 2 minutes; setpoints, OVP/OCP thresholds, output on/off; mains on, off
   and cycle through `lab power`. No serial command clears a trip or switches OVP/OCP off, so the
-  Clear button and Cycle power-cycle the mains; the supply then comes back with the output off
-  and its stored setpoints, and the panel sends the setpoints it applied again.
+  Clear button (shown on a trip) and Cycle power-cycle the mains; the supply comes back with its
+  stored setpoints.
 - Meter (zt): multimeter functions with a live reading, min/max/mean and a trend; scope waveform
   and measurements; the meter's own screen.
 - tinySA: spectrum sweep with peaks and noise floor; its screen.
@@ -41,7 +41,7 @@ states current without opening ports the panels hold.
 
 ## Tested (2026-12-06, X11, NVIDIA)
 
-Overview with the bench filip; psu panel live readings; meter V DC live; tinySA sweep 1-350 MHz;
-NanoVNA sweep 1-900 MHz with S11, SWR, Smith and S21. Not yet clicked through: the Clear and
-Cycle buttons, OVP/OCP buttons, scope tab, screen tabs. The power cycle behavior behind Clear was
-measured with `lab power psu cycle` (tools/kq/README.md).
+Overview with the bench filip; psu panel live readings, Apply, Output on/off, Set OVP (0.5 V
+at 1 V output: TRIP shown with the Clear button), Clear (trip gone); meter V DC live; tinySA
+sweep 1-350 MHz; NanoVNA sweep 1-900 MHz with S11, SWR, Smith and S21. Not yet clicked through:
+Set OCP, scope tab, screen tabs.

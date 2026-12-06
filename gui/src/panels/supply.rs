@@ -26,9 +26,6 @@ pub struct SupplyPanel {
     busy: Option<String>,
     error: Option<String>,
     mains: Option<String>,
-    /// The last `set` sent from this panel: the supply forgets serial setpoints when its mains
-    /// goes off, so they are sent again after mains on or a cycle.
-    last_set: Option<Vec<String>>,
 }
 
 impl SupplyPanel {
@@ -52,7 +49,6 @@ impl SupplyPanel {
             busy: None,
             error: None,
             mains: None,
-            last_set: None,
         };
         p.refresh_mains(cx);
         p
@@ -109,15 +105,8 @@ impl SupplyPanel {
             let r = task.await;
             this.update(cx, |p, cx| {
                 p.busy = None;
-                match r {
-                    Err(e) => p.error = Some(e),
-                    Ok(_) if action != "off" => {
-                        if let Some(args) = p.last_set.clone() {
-                            p.busy = Some("setting the setpoints again".into());
-                            p.worker.run_owned("set", args);
-                        }
-                    }
-                    Ok(_) => {}
+                if let Err(e) = r {
+                    p.error = Some(e);
                 }
                 p.activate(true);
                 p.refresh_mains(cx);
@@ -143,7 +132,6 @@ impl SupplyPanel {
             return;
         }
         args.push("--yes".into());
-        self.last_set = Some(args.clone());
         self.busy = Some("setting".into());
         self.worker.run_owned("set", args);
     }
@@ -216,7 +204,7 @@ impl Render for SupplyPanel {
                                     }),
                             )
                             .child(if trip {
-                                button("clear-trip", "Clear (power cycle)")
+                                button("clear-trip", "Clear")
                                     .small()
                                     .danger()
                                     .disabled(self.busy.is_some())
@@ -300,7 +288,7 @@ impl Render for SupplyPanel {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(caption("Mains (lab power, through the switch wired to it). A power cycle clears a trip and switches OVP/OCP off; the output stays off and the setpoints applied here are sent again."))
+                            .child(caption("Mains (lab power, through the switch wired to it). A power cycle clears a trip and switches OVP/OCP off; the supply comes back with its stored setpoints."))
                             .child(div().text_lg().child(format!("mains {}", self.mains.clone().unwrap_or("...".into()))))
                             .child(
                                 div()
