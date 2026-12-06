@@ -102,11 +102,10 @@ dir = "in"
 [ports."relay.nc"]
 kind = "mains"
 dir = "out"                      # closed while the relay is released
-
-[actions]                        # step 3: tool subcommands, run as kq -p {port} <action>
-off = "relay 1"                  # energize: NC opens, downstream loses mains
-on = "relay 0"
-state = "relay"
+from = "relay.in"                # mains passes from relay.in
+# tool subcommands, run as kq -j -p {port} <...>; the state reply's "relay" field is
+# "released" while the contact is closed
+switch = { on = "relay 0 --yes", off = "relay 1 --yes", state = "relay", key = "relay", on_value = "released" }
 
 [update]
 method = "rp2040-uf2"            # 1200-baud reboot, then picotool load
@@ -122,11 +121,7 @@ settings = ["url", "token", "entity"]
 [ports.out]
 kind = "mains"
 dir = "out"
-
-[actions]
-on = "builtin"
-off = "builtin"
-state = "builtin"                # state, and power in W when sensor.<name>_power exists
+switch = "driver"                # state, and power in W when sensor.<name>_power exists
 ```
 
 ```toml
@@ -246,10 +241,12 @@ that uses the role, whatever language its tool is written in.
 ## Power through the wiring
 
 The supply type declares a `mains` input and nothing about how it is switched. `lab power psu off`
-walks from `psu.mains` upstream over the wires to the first port that has an `off` action
-(here `bridge1.relay.nc`, else `plug3.out`) and runs it. `cycle` = off, wait, on, then wait until
-the component answers again. The same works for anything with a mains input. `kq power` goes away
-once `lab power` exists; the bridge relay becomes `kq relay 1|0` (state without an argument).
+walks from `psu.mains` upstream over the wires, through ports that pass mains on (`from`), and
+collects every port with a `switch` (here `bridge1.relay.nc`, then `plug3.out`). `off` switches
+the nearest one that answers, `on` switches all of them on, `cycle` = off, wait, on; `on` and
+`cycle` then wait until the component answers again and read it, and refuse while `lab check`
+reports an error. The same works for anything with a mains input. The bridge relay on its own is
+`kq relay [0|1]`.
 
 ## Per-component commands
 
@@ -275,7 +272,7 @@ exe = "target/release/foo"
 ## How tools fit in
 
 Tools do not read `lab.toml`. `lab` resolves a component to a tool and its flags (`--port`,
-`--serial`, env such as `KQ_POWER_VIA`) and runs it. A new tool becomes a component by adding a
+`--serial`) and runs it. A new tool becomes a component by adding a
 type file that names it. The installer still links every tool, so `kq read` keeps working on a
 bench with one supply.
 
@@ -313,7 +310,7 @@ a bench file can be committed safely.
 1. `lab` with `status`, `detect`, `show`, `run`, and types for kq, kq-bridge, ch340, zt,
    nanovna, tinysa, ha-switch. The `identify` fields in CONVENTIONS.md and in each tool's `info`.
 2. Ground domains and `check`; `wire add/rm/list/clear`. (done)
-3. `power` through the wiring, the `ha-switch` driver, `kq relay`; then `kq power` is removed.
+3. `power` through the wiring, the `ha-switch` driver, `kq relay`; then `kq power` is removed. (done)
 4. `install`: builds, per-component commands with the clash check, the bench skill.
 5. `update` (kq-bridge first, then OpenOSC).
 6. `lab show --svg`: the same wiring drawn for people (below). Each component box shows its name,

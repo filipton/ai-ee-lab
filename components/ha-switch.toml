@@ -8,3 +8,4 @@ settings = ["url", "token", "entity"]
 [ports.out]
 kind = "mains"
 dir = "out"
+switch = "driver"       # lab power switches it through the driver

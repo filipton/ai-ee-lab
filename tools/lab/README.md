@@ -7,7 +7,7 @@ how each is reached, and what is permanently wired to what. Design and roadmap: 
 |---|---|
 | Reads | `benches/<LAB_BENCH>.toml` (or `LAB_FILE`), component types in `components/*.toml`, `.env` |
 | Needs | Python 3.11+ (`tomllib`), pyserial |
-| Status | Steps 1 and 2 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire` (see Tested) |
+| Status | Steps 1 to 3 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire`, `power` (see Tested) |
 
 ## Setup
 
@@ -23,6 +23,7 @@ Pick the bench in `.env` at the repo root: `LAB_BENCH=filip` (reads `benches/fil
 | `lab show [NAME]` | Components, their ports and what each port is wired to (temporary wires marked) |
 | `lab check [--all-connected]` | Ground nets and issues (below); exit 2 when there is an error |
 | `lab wire add A B [--note TEXT]`, `rm A B`, `list`, `clear` | Temporary wires: a probe clipped on for this session |
+| `lab power NAME status\|on\|off\|cycle [--off-time S] [--yes]` | Mains of NAME through the switches wired upstream of its mains input (below); all but `status` need `--yes` |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
 
@@ -59,6 +60,13 @@ that returns the common `info` fields), `[ports.<name>]` (`kind`, `dir`, `ground
 - `ground_ties = [{ domains = ["host", "probe"], when = "usb-connected" }]`: domains joined inside
   the component; `when` makes it apply only while the component is on USB (the ZT-703S).
 
+and for mains switching, on a port:
+- `switch = "driver"`: the component's built-in driver switches it (`ha-switch`).
+- `switch = { on, off, state, key, on_value }`: tool subcommands, run as `<tool> -j <args> ...`;
+  the port is on when the state reply's `key` field equals `on_value` (the bridge relay).
+- `from = "relay.in"`: mains reaches this port from that input, so `lab power` keeps walking
+  upstream past it.
+
 How components are found:
 - `usb-serial`: the USB device with the type's USB ID and the bench file's `serial`.
 - `usb-serial-or-location`: the same, or the USB socket (`location`) for adapters without a serial.
@@ -92,6 +100,19 @@ ground. Issues, most severe first:
 "On USB" means found now; `--all-connected` counts every USB component as plugged in.
 Temporary wires live in `~/.local/state/ai-ee-lab/wires.json`, keyed by bench file.
 
+## power
+
+`lab power psu ...` starts at the supply's mains input (the one `kind = "mains"`, `dir = "in"`
+port) and follows the wire to its source, through `from` ports, until the wiring ends. Every
+port with a `switch` on the way counts, nearest first.
+
+- `status`: each switch's state; `mains` is `on` when all are on, `off` when one is off.
+- `off`: the nearest switch that answers; the ones that did not are listed in `skipped`.
+- `on`: every switch on, from the wall in. `cycle`: off, `--off-time` (3 s), on.
+- `on` and `cycle` refuse while `lab check` reports an error, then wait up to 30 s for the
+  component to answer (its `identify` action) and run its `read` action.
+- The refusal without `--yes` and every reply list what is wired to the component's outputs.
+
 ## status states
 
 `connected`, `disconnected`, `not answering` (adapter present, device silent), `ambiguous`
@@ -108,6 +129,15 @@ plugged in, an unset `${VAR}` (`error` for that entry only), an unknown type and
 missing component (refused with the reason); `replugged` after rebooting the bridge (1200 baud,
 `picotool reboot`), cleared on the next status. Not tested: `detect --write`, `ambiguous`,
 `mismatch`, `not answering`, nanovna and tinysa (not plugged in).
+
+`power`, 2026-12-06: `status` on `benches/filip.toml` (plug3 on, 1 W), and on a scratch copy with
+the bridge relay between plug3 and the supply (relay read through `kq relay`: released, so on);
+the `--yes` refusal; `on --yes` refused by a `probe-on-mains` check error before switching; Home
+Assistant unreachable (`mains: unknown` with the reason); `power meter` and `power bridge1`
+refused (no mains input of their own); `cycle --yes` through plug3 (supply answered about 1 s
+after mains on, output off), `off --yes` (supply `not answering` in `status`), `on --yes`
+(answers, firmware U4.0, output off). Not tested: switching through the relay (no relay module
+fitted).
 
 `check` and `wire`, 2026-12-06, bridge1 and the meter on USB: `benches/filip.toml` gives no
 issues; with `wire add meter.ch1 psu.out`, `isolation-bypassed` for bridge1 (path through the

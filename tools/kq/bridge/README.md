@@ -59,8 +59,8 @@ Behavior:
 
 ## Relay (optional)
 
-A relay module on D0 lets `kq power --via relay` switch the supply's mains (and so clear a trip)
-without a smart plug. Use a 1-channel 5 V module with high-level trigger (or an H/L jumper set to
+A relay module on D0 lets `kq relay` and `lab power psu off|on|cycle` switch the supply's mains
+(and so clear a trip) without a smart plug. Use a 1-channel 5 V module with high-level trigger (or an H/L jumper set to
 H), transistor driver and flyback diode, contacts rated 10 A 250 VAC (e.g. SRD-05VDC-SL-C).
 Low-level-trigger modules often do not switch fully off from a 3.3 V high.
 

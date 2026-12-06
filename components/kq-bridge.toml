@@ -6,6 +6,11 @@ usb = [{ vid = 0xaee1, pid = 0x0001 }]
 # The optocouplers keep these two grounds apart; lab check reports a path that joins them.
 isolated = [["host", "target"]]
 
+# The bridge forwards kq's frames to the supply and answers relay frames itself.
+[tool]
+name = "kq"
+args = ["-p", "{port}"]
+
 [ports.usb]
 kind = "usb"
 ground = "host"
@@ -22,7 +27,11 @@ dir = "in"
 
 [ports."relay.nc"]
 kind = "mains"
-dir = "out"             # closed while the relay is released (D0 low)
+dir = "out"
+from = "relay.in"       # mains passes from relay.in while the contact is closed
+# Closed while the relay is released (D0 low). lab power runs these through the tool; the state
+# reply's "relay" field reads "released" while the contact is closed.
+switch = { on = "relay 0 --yes", off = "relay 1 --yes", state = "relay", key = "relay", on_value = "released" }
 
 [update]
 method = "rp2040-uf2"   # 1200-baud reboot, then picotool load

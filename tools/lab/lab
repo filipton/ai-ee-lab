@@ -11,6 +11,7 @@ Examples
   lab show                         components, ports and wires
   lab show psu                     what each port of psu is wired to
   lab check                        ground nets, isolation bypassed, ground loops, probes on mains
+  lab power psu status             mains of psu through the relay and plug wired upstream of it
   lab wire add meter.ch1 psu.out   a probe clipped on for this session
   lab run psu -j read              kq -p <psu's port> -j read
 
@@ -23,8 +24,10 @@ import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -44,6 +47,8 @@ STATE_FILE = os.path.join(STATE_DIR, "devices.json")
 WIRES_FILE = os.path.join(STATE_DIR, "wires.json")   # temporary wires, per bench file
 BY_ID = "/dev/serial/by-id"
 TOOL_TIMEOUT = 15   # s: longest a tool's identify may take (a supply answers in under 1 s)
+SWITCH_SETTLE = 10  # s: longest wait for a Home Assistant switch to report its new state
+BOOT_WAIT = 30      # s: longest wait for a component to answer after mains on
 
 
 class ToolError(Exception):
@@ -273,23 +278,48 @@ def run_tool(bench, name, info, extra, capture=True):
         return {"error": (r.stderr or r.stdout).strip() or f"{argv[0]} exited {r.returncode}"}
 
 
+def ha_request(bench, name, path, body=None):
+    """GET (body None) or POST to the Home Assistant REST API of the component's url and token."""
+    url, token = bench.setting(name, "url"), bench.setting(name, "token")
+    req = urllib.request.Request(url.rstrip("/") + path, method="GET" if body is None else "POST",
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
 def ha_state(bench, name):
-    url, token, entity = (bench.setting(name, k) for k in ("url", "token", "entity"))
-    def get(path):
-        req = urllib.request.Request(url.rstrip("/") + path, headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return json.load(r)
+    entity = bench.setting(name, "entity")
     try:
-        state = get(f"/api/states/{entity}")["state"]
+        state = ha_request(bench, name, f"/api/states/{entity}")["state"]
     except urllib.error.HTTPError as e:
-        return {"state": "error", "detail": f"Home Assistant: HTTP {e.code} {e.reason}"}
+        hint = {401: " (check the token)", 404: f" (no entity {entity})"}.get(e.code, "")
+        return {"state": "error", "detail": f"Home Assistant: HTTP {e.code} {e.reason}{hint}"}
     except (urllib.error.URLError, OSError) as e:
-        return {"state": "disconnected", "detail": f"Home Assistant at {url} not reachable ({getattr(e, 'reason', e)})"}
+        return {"state": "disconnected", "detail": f"Home Assistant at {bench.setting(name, 'url')} "
+                f"not reachable ({getattr(e, 'reason', e)})"}
     try:
-        power = float(get(f"/api/states/sensor.{entity.split('.', 1)[1]}_power")["state"])
+        power = float(ha_request(bench, name, f"/api/states/sensor.{entity.split('.', 1)[1]}_power")["state"])
     except (urllib.error.URLError, OSError, ValueError, KeyError):
         power = None
     return {"state": state, "entity": entity, "power_w": power}
+
+
+def ha_switch(bench, name, on):
+    """Turns the Home Assistant switch on or off and waits until it reports the new state."""
+    want, entity = "on" if on else "off", bench.setting(name, "entity")
+    try:
+        ha_request(bench, name, f"/api/services/switch/turn_{want}", {"entity_id": entity})
+    except (urllib.error.URLError, OSError) as e:
+        raise ToolError(f"{name}: Home Assistant turn_{want} failed ({getattr(e, 'reason', e)})") from e
+    end = time.time() + SWITCH_SETTLE
+    while True:
+        d = ha_state(bench, name)
+        if d["state"] == want:
+            return d
+        if time.time() >= end:
+            raise ToolError(f"{name}: {entity} reports {d['state']!r} {SWITCH_SETTLE} s after turn_{want}")
+        time.sleep(0.5)
 
 
 def resolve(bench, name, devices, probe=True):
@@ -325,6 +355,62 @@ def resolve(bench, name, devices, probe=True):
                 d.update(state="mismatch", detail=f"device reports serial {info['serial']}")
     return d
 
+
+
+# ---------------------------------------------------------------- mains switching
+
+def mains_path(bench, name):
+    """The switchable ports between the component's mains input and the wall, nearest first."""
+    ports = bench.type(name).get("ports", {})
+    passed = {spec.get("from") for spec in ports.values()}   # inputs that only feed another port
+    inputs = [p for p, spec in ports.items()
+              if spec.get("kind") == "mains" and spec.get("dir") == "in" and p not in passed]
+    if len(inputs) != 1:
+        raise ToolError(f"{name} has {len(inputs) or 'no'} mains inputs; lab power needs one")
+    ref, path, seen = f"{name}.{inputs[0]}", [], set()
+    while True:
+        up = bench.wired_to(ref)
+        if not up:   # the bench file ends here: a wall socket as far as lab knows
+            return path
+        if len(up) > 1:
+            raise ToolError(f"{ref} is wired to {', '.join(up)}: one mains source expected")
+        if up[0] in seen:
+            raise ToolError(f"the mains wiring from {name} runs in a circle at {up[0]}")
+        seen.add(up[0])
+        u_name, u_port = split_port(up[0])
+        spec = bench.type(u_name)["ports"][u_port]
+        if spec.get("switch"):
+            path.append(up[0])
+        if not spec.get("from"):
+            return path
+        ref = f"{u_name}.{spec['from']}"
+
+
+def switch(bench, ref, devices, on=None):
+    """State of a switchable port: {'port', 'state': 'on'|'off'|..., ...}; on=True/False switches
+    it first. Home Assistant switches report their own state; a tool's reply gives the rest."""
+    name, port = split_port(ref)
+    sw = bench.type(name)["ports"][port]["switch"]
+    if sw == "driver":
+        d = ha_state(bench, name) if on is None else ha_switch(bench, name, on)
+        return {"port": ref, **{k: v for k, v in d.items() if v is not None}}
+    found = resolve(bench, name, devices, probe=False)
+    if found["state"] != "connected":
+        raise ToolError(f"{name} is {found['state']}: {found.get('detail', '')}")
+    r = run_tool(bench, name, found, ["-j"] + shlex.split(sw["state" if on is None else "on" if on else "off"]))
+    if "error" in r:
+        raise ToolError(f"{name}: {r['error']}")
+    return {"port": ref, "state": "on" if r.get(sw["key"]) == sw["on_value"] else "off"}
+
+
+def wait_answer(bench, name):
+    """After mains on: the component's resolve once it answers, up to BOOT_WAIT."""
+    end = time.time() + BOOT_WAIT
+    while True:
+        d = resolve(bench, name, usb_devices())
+        if d["state"] == "connected" or time.time() >= end:
+            return d
+        time.sleep(1)
 
 
 # ---------------------------------------------------------------- ground nets
@@ -619,6 +705,70 @@ def cmd_wire(bench, args):
          or "no temporary wires")
 
 
+def cmd_power(bench, args):
+    if args.name not in bench.components:
+        raise ToolError(f"no component {args.name!r} in {bench.path}")
+    path, devices = mains_path(bench, args.name), usb_devices()
+    if not path:
+        raise ToolError(f"nothing between {args.name}'s mains input and the wall can switch "
+                        f"(lab show {args.name}: add the plug or relay and its [[wire]] to the bench file)")
+    outputs = {f"{args.name}.{p}": bench.wired_to(f"{args.name}.{p}")
+               for p, spec in bench.type(args.name).get("ports", {}).items() if spec.get("dir") == "out"}
+    d = {"name": args.name, "action": args.action, "outputs": outputs}
+    if args.action == "status":
+        try:
+            d["switches"] = [switch(bench, r, devices) for r in path]
+        except ToolError as e:
+            raise ToolError(f"{e} (mains state of {args.name} unknown)") from e
+    else:
+        if not args.yes:
+            wired = "; ".join(f"{o} -> {', '.join(w)}" for o, w in outputs.items() if w) or "nothing wired to its outputs"
+            raise ToolError(f"power {args.action} switches the mains of {args.name} and with it its outputs "
+                            f"({wired}); needs --yes")
+        if args.action in ("on", "cycle"):
+            errors = [i["message"] for i in check_bench(bench, usb_present(bench, devices, False))[0]
+                      if i["level"] == "error"]
+            if errors:
+                raise ToolError("lab check reports errors, not switching on: " + "; ".join(errors))
+        if args.action in ("off", "cycle"):
+            failed = []
+            for r in path:   # the nearest switch that works; a further one cuts the same mains
+                try:
+                    d["switched_off"] = switch(bench, r, devices, False)
+                    break
+                except ToolError as e:
+                    failed.append(str(e))
+            else:
+                raise ToolError("no switch on the mains path answered: " + "; ".join(failed))
+            if failed:
+                d["skipped"] = failed
+            if args.action == "cycle":
+                time.sleep(args.off_time)
+        if args.action in ("on", "cycle"):
+            d["switched_on"] = [switch(bench, r, devices, True) for r in reversed(path)]
+        d["switches"] = [switch(bench, r, usb_devices()) for r in path]
+    states = [s_["state"] for s_ in d["switches"]]
+    d["mains"] = "on" if all(x == "on" for x in states) else "off" if "off" in states else "unknown"
+    if args.action in ("on", "cycle") and "identify" in bench.type(args.name).get("actions", {}):
+        a = wait_answer(bench, args.name)
+        d["answer"] = {k: v for k, v in a.items() if k not in ("name", "type", "usb_number") and v is not None}
+        if a["state"] != "connected":
+            raise ToolError(f"mains is on, but {args.name} did not answer within {BOOT_WAIT} s: {a.get('detail', a['state'])}")
+        read = bench.type(args.name)["actions"].get("read")
+        if read:
+            d["read"] = run_tool(bench, args.name, a, ["-j", read])
+    text = [f"{args.name} mains {d['mains']}"]
+    text += [f"  {s_['port']}: {s_['state']}" + (f", {s_['power_w']:g} W" if s_.get("power_w") is not None else "")
+             + (f" ({s_['detail']})" if s_.get("detail") else "") for s_ in d["switches"]]
+    text += [f"  skipped: {e}" for e in d.get("skipped", [])]
+    if "answer" in d:
+        text.append(f"  {args.name} answers" + (f", firmware {d['answer']['firmware']}" if d["answer"].get("firmware") else ""))
+    if "read" in d:
+        text.append("  read: " + json.dumps(d["read"]))
+    text += [f"  {o} -> {', '.join(w)}" for o, w in outputs.items() if w]
+    emit(args, d, "\n".join(text))
+
+
 def cmd_run(bench, args):
     if args.name not in bench.components:
         raise ToolError(f"no component {args.name!r} in {bench.path}")
@@ -640,6 +790,8 @@ EXAMPLES = {
     "check": ["lab check", "lab -j check", "lab -j check --all-connected"],
     "wire": ["lab wire add meter.ch1 psu.out --note 'ripple at 1 A'", "lab -j wire list",
              "lab wire rm meter.ch1 psu.out", "lab wire clear"],
+    "power": ["lab power psu status", "lab -j power psu status", "lab -j power psu off --yes",
+              "lab -j power psu on --yes", "lab -j power psu cycle --off-time 10 --yes"],
     "run": ["lab run psu -j read", "lab run meter -j dmm -f vdc", "lab run psu -j info"],
     "guide": ["lab guide"],
     "commands": ["lab commands", "lab -j commands"],
@@ -689,12 +841,26 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   in show (temporary) and count in check. lab wire rm A B, lab wire clear when done.
   Kept in ~/.local/state/ai-ee-lab/wires.json until removed.
 
+## power JSON
+  lab power NAME status|on|off|cycle follows NAME's mains input upstream over the wires to the
+  switches on the way (bridge relay, Home Assistant plug).
+  switches: [{port, state: on|off|unavailable|disconnected|error, power_w, detail}], nearest first
+  mains: on (every switch on) | off (one is off) | unknown
+  outputs: {port: [what is wired to it]} for NAME's outputs, temporary wires included
+  off switches the nearest switch that answers (skipped: why the nearer ones did not);
+  on switches every switch on, from the wall in; on/cycle then wait up to 30 s until NAME
+  answers: answer (status fields) and read (its read action, e.g. the supply's output status)
+  on and cycle refuse while lab check reports an error.
+
 ## Workflows
   "what is on the bench?"            lab -j status
   "what is connected to the supply?" lab -j show psu   (ports -> wired_to)
   "can I probe X with the meter?"    lab wire add meter.ch1 X; lab -j check; read the issues
                                      before the user clips on; lab wire rm after
   "can I plug the meter into USB?"   lab -j check --all-connected
+  "is the supply's mains on?"        lab -j power psu status
+  "power-cycle the supply" / "the    lab -j power psu cycle --yes (only on request); check
+   supply tripped"                   read.status afterwards, report it if the output is not off
   "read the supply / the meter"      lab run psu -j read / lab run meter -j dmm
                                      (or the tool directly with the port from status)
   "I plugged in something new"       lab -j detect, then lab detect --write to add it
@@ -710,6 +876,8 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
 
 ## Safety
   - lab run passes arguments to the tool unchanged: the tool's own --yes rules apply.
+  - lab power on/off/cycle need --yes and switch mains: tell the user and run them only when
+    asked. Mains cut by the relay comes back when the bridge stops running (unplugged, PC off).
   - Before anything that energizes an output, check lab -j show <name> for what is wired to it
     and run lab -j check; do not go ahead past an error without the user.
 """
@@ -718,10 +886,12 @@ SKILL_DESCRIPTION = (
     "The user's bench as components with the `lab` CLI (ai-ee-lab): which instruments, adapters "
     "and switches exist, which are connected or disconnected right now, their serials, ports and "
     "what is permanently wired to what, ground links and ground loops through USB (lab check), "
-    "probes clipped on for a session (lab wire), and running an instrument's tool against the "
-    "right device. Use first when the user asks what is on the bench, what is connected, how "
+    "probes clipped on for a session (lab wire), switching a component's mains or power-cycling it "
+    "through the relay or smart plug wired to it (lab power), and running an instrument's tool "
+    "against the right device. Use first when the user asks what is on the bench, what is connected, how "
     "something is wired, whether probing or plugging something in makes a ground loop, before using "
-    "several instruments together, or mentions lab, bench, components, wiring or ground."
+    "several instruments together, wants to switch the supply's mains or power-cycle it, or mentions "
+    "lab, bench, components, wiring, ground, mains or power cycle."
 )
 
 
@@ -746,12 +916,14 @@ Most common:
 {prog} -j status
 {prog} -j show psu
 {prog} wire add meter.ch1 psu.out && {prog} -j check
+{prog} -j power psu status
 {prog} run psu -j read
 ```
 
 Safety: `{prog} run` passes arguments to the instrument's tool unchanged; that tool's `--yes`
-rules apply. Check what is wired to an output (`{prog} -j show NAME`) and run `{prog} -j check`
-before energizing it.
+rules apply. `{prog} power NAME on|off|cycle` switch mains and need `--yes`: only when the user
+asks. Check what is wired to an output (`{prog} -j show NAME`) and run `{prog} -j check` before
+energizing it.
 Design: {os.path.join(REPO, "docs", "lab.md")}
 """
 
@@ -810,6 +982,12 @@ def build_parser():
     s.add_argument("a", nargs="?", help="port, e.g. meter.ch1")
     s.add_argument("b", nargs="?", help="port, e.g. psu.out")
     s.add_argument("--note", help="what the wire is for")
+    s = sp("power", "mains of a component through the switches wired upstream of its mains input "
+                    "(relay, smart plug): status, on, off, cycle; on/cycle wait for it to answer")
+    s.add_argument("name")
+    s.add_argument("action", choices=["status", "on", "off", "cycle"])
+    s.add_argument("--off-time", type=float, default=3.0, help="seconds off during cycle (default 3)")
+    s.add_argument("--yes", action="store_true", help="required for on, off and cycle")
     s = sp("run", "run a component's tool against its device: lab run psu -j read")
     s.add_argument("name")
     s.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the tool")
@@ -837,7 +1015,7 @@ def main(argv=None):
     try:
         bench = Bench(load_env())
         return {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "check": cmd_check,
-                "wire": cmd_wire, "run": cmd_run}[args.cmd](bench, args) or 0
+                "wire": cmd_wire, "power": cmd_power, "run": cmd_run}[args.cmd](bench, args) or 0
     except (ToolError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError, OSError) as e:
         if args.json:
             print(json.dumps({"error": str(e)}))
