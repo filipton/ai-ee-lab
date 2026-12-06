@@ -15,6 +15,8 @@ args = ["-p", "{port}"]
 
 [actions]
 identify = "info"
+backup = "backup"       # <tool> -j backup -o FILE; lab update runs it before flashing
+restore = "restore"     # <tool> -j restore FILE [--yes]
 
 [ports.usb]
 kind = "usb"

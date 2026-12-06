@@ -27,6 +27,8 @@ file, run `lab install` again.
 | `lab power NAME status\|on\|off\|cycle [--off-time S] [--yes]` | Mains of NAME through the switches wired upstream of its mains input (below); all but `status` need `--yes` |
 | `lab install [--dry-run] [--uninstall] [--no-skill]` | A command per component, builds, the `lab-bench` skill (below); exit 2 when something was refused |
 | `lab update NAME [--channel stable\|prerelease] [--file F] [--force] [--yes]` | Firmware of NAME and of what it is reached through; without `--yes` a version check (docs/lab.md, Updates) |
+| `lab backup [NAME] [--label L]` | Settings and calibration of NAME (or of every component that can) through its tool, into `~/.local/share/ai-ee-lab/backups/<bench>/<name>/` |
+| `lab restore NAME [--file F] [--list] [--yes]` | What differs from the newest backup (or F); `--yes` writes it back |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
 
@@ -153,6 +155,12 @@ the same API, asset regex, channel `stable` or `prerelease`), cached in
 `~/.cache/ai-ee-lab/firmware`. Bench settings per component: `channel`, `mirror` (API base URL).
 Needs: picotool (rp2040-uf2), dfu-util (stm32-dfu), the Pico SDK for the bridge build.
 
+With `--yes`, a component whose type has a `backup` action is backed up before it is flashed
+(`--no-backup` skips it); after the update lab runs the tool's restore dry run against that backup
+and reports what differs. `lab restore NAME --yes` writes it back. Types name the actions:
+`[actions] backup = "backup"`, `restore = "restore"` (zt, nanovna, tinysa; see each tool's README
+for what it saves and what it cannot write back).
+
 ## status states
 
 `connected`, `disconnected`, `not answering` (adapter present, device silent), `ambiguous`
@@ -197,7 +205,15 @@ prerelease channel of bve/OpenOSC (0.23.18, newer); `--file` with a 0.22.21 pack
 Recovery installs on request); nanovna1 1.2.50 against DiSlord/NanoVNA-D (1.2.46, not newer);
 tinysa1 without a source (refused, asks for `--file`), a non-.bin file refused; psu (plan for
 bridge1); a mirror without the repo (HTTP 404 reported) and an asset regex no release matches.
-Not tested: any `--yes` update (bridge flash, OpenOSC install, DFU write).
+Then with `--yes`: `lab update psu --yes` rebuilt and flashed bridge1 (3 s; `relay` answered,
+`status` reported it replugged, the supply answered through it); `lab update meter --yes` installed
+OpenOSC 0.23.18 from the stable release with a backup first, and the comparison afterwards found
+no difference. Not flashed: nanovna1 and tinysa1 run builds newer than any release (an update
+would be a downgrade). Not tested: a DFU write.
+
+`backup` and `restore`, 2026-12-06: `lab backup` for meter, tinysa1 and nanovna1; `restore` dry
+runs for each; `lab restore meter --yes` after changing two values; `restore psu` refused (no
+restore action).
 
 `check` and `wire`, 2026-12-06, bridge1 and the meter on USB: `benches/filip.toml` gives no
 issues; with `wire add meter.ch1 psu.out`, `isolation-bypassed` for bridge1 (path through the

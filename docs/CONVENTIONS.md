@@ -29,6 +29,7 @@ Every tool must provide:
 | Top-level `<tool> -h` | Says "AI agents: start with `<tool> guide` and `<tool> -j commands`" |
 | `<tool> find` | Lists matching devices **without** opening them; `[]` with `-j` when nothing is connected |
 | `<tool> -j info` | Identifies the device. Always has `model`, `serial`, `firmware`, `port` (`null` where the device has none, e.g. a supply whose protocol has no serial query); tool-specific fields may follow. `lab` reads these fields for every component (docs/lab.md) |
+| `<tool> -j backup -o FILE`, `<tool> -j restore FILE [--yes]` | Where the device has settings or calibration: `backup` writes them as JSON with `tool`, `model`, `serial`, `firmware`, `time`; `restore` without `--yes` lists what differs, with `--yes` writes only those values; what the device cannot take back is named. `lab update` runs `backup` before flashing |
 | `<tool> skill` | Prints the tool's Claude Code `SKILL.md`. `install.sh` installs it into every Claude skills dir, so agents in **any** project discover the tool from the user's request |
 
 When a command is added or changed, update `EXAMPLES`, `AGENT_GUIDE`, `SKILL_DESCRIPTION` and the

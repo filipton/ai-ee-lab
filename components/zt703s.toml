@@ -13,6 +13,8 @@ args = ["--serial", "{serial}"]
 
 [actions]
 identify = "info"
+backup = "backup"       # <tool> -j backup -o FILE; lab update runs it before flashing
+restore = "restore"     # <tool> -j restore FILE [--yes]
 read = "dmm"
 
 [ports.usb]

@@ -135,6 +135,8 @@ log (firmware rule).
 | `zt key KEY [--ms 1200]` | Press a panel key: `F1-F4 MENU UP DOWN LEFT RIGHT MODE HOLD AUTO REL` |
 | `zt sys [--power-off MIN] [--display-off S] [--dim PCT] [--remote on\|off] [--clock 200\|280\|360] [--parallel on\|off] [--diag]` | Idle timers, remote mode, performance profile, parallel mode; `--diag` adds stalls, boot times, performance, memory |
 | `zt cal` | Calibration status and factory record (read only) |
+| `zt backup [-o FILE]` | Every `SYST:SET` setting, the setup rows of the display, channel, acquisition, measurement, Bode and DMM menus, the calibration record and the file lists as JSON |
+| `zt restore FILE [--yes]` | Writes back the settings and menu rows that differ; the dry run lists them (it switches screens to read the menus and returns to the one it started on) |
 | `zt update FILE.OSC [--yes]` | Install an OpenOSC package; without `--yes` only checks the file and the meter (Recovery / firmware notes) |
 
 ### Global options
@@ -259,7 +261,13 @@ leave USB (30 s) and return (120 s), and checks that the same serial reports the
 version. JSON: `file, package_version, installed_version, newer, serial, bytes, updated`.
 Recovery checks that the package is for this board and shows the reason on screen if it refuses.
 Tested 2026-12-06: the check without `--yes` with 0.23.17 and 0.22.21 packages on 0.23.17, and the
-file name refusal; the upload and install are not tested yet.
+file name refusal. `lab update meter --yes` on 2026-12-06: 0.23.17 to 0.23.18 (stable release
+download, backup, upload, install, back with the same serial) in 70 s; afterwards every setting
+and menu row matched the backup.
+
+`zt backup` reads 34 settings and 96 menu rows in about 5 s. `zt restore` tested with brightness
+and the DMM digit font changed (both and the dependent LOOKPRESET row written back; a second run
+finds nothing). Strings are written quoted, Booleans as ON/OFF.
 
 Hold **F2** at power-on (or `zt scpi SYST:REC`) for OpenOSC Recovery; hold **F1** for the stock
 updater. Original firmware for reverting: `~/zt703s-firmware/stock/ZOYI-703S-FW-V1.6.27.ZTK`.

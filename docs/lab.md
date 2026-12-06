@@ -276,6 +276,12 @@ from `--channel` or the component's `channel` setting. Downloads are kept in
 `~/.cache/ai-ee-lab/firmware`. Without `--yes` nothing is downloaded or flashed; with it, a release
 that is not newer than the installed firmware is skipped unless `--force`.
 
+Before flashing, lab runs the component's `backup` action (settings, menu setups, calibration
+data as JSON in `~/.local/share/ai-ee-lab/backups/<bench>/<name>/`), and afterwards the tool's
+restore dry run against that backup, so the reply says whether the update changed anything.
+`lab restore NAME --yes` writes the differing values back; `lab backup` and `lab restore` also work
+on their own. What a device cannot take back (NanoVNA calibration arrays) is saved and named.
+
 ## Per-component commands
 
 `lab install` puts a command named after each component on PATH: `psu read` runs
@@ -316,6 +322,8 @@ a probe.
 | `benches/<name>.toml` | yes | a bench; `benches/filip.toml` is this one |
 | `.env` | no (ignored) | secrets and per-machine values, and `LAB_BENCH=filip` to pick the bench |
 | `~/.local/state/ai-ee-lab/wires.json` | no | temporary wires |
+| `~/.local/share/ai-ee-lab/backups/` | no | component backups (`lab backup`, and before each update) |
+| `~/.cache/ai-ee-lab/firmware/` | no | downloaded firmware |
 
 TOML is read with Python's `tomllib` (standard library, 3.11+); no YAML dependency.
 

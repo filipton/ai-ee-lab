@@ -14,6 +14,7 @@ Examples
   lab power psu status             mains of psu through the relay and plug wired upstream of it
   lab install                      a command per component (psu -j read), the lab-bench skill
   lab update meter                 installed firmware against the newest release
+  lab backup                       settings and calibration of every component that has them
   lab wire add meter.ch1 psu.out   a probe clipped on for this session
   lab run psu -j read              kq -p <psu's port> -j read
 
@@ -49,6 +50,7 @@ ENV_FILE = os.path.join(REPO, ".env")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "ai-ee-lab")
 STATE_FILE = os.path.join(STATE_DIR, "devices.json")
 WIRES_FILE = os.path.join(STATE_DIR, "wires.json")   # temporary wires, per bench file
+BACKUP_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "ai-ee-lab", "backups")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "ai-ee-lab", "firmware")
 GITHUB_API = "https://api.github.com"
 UPDATE_TIMEOUT = 600   # s: longest a tool's firmware update may take (the ZT-703S: upload and install)
@@ -652,6 +654,59 @@ def firmware_file(bench, name, d, args, out):
     return out["file"]
 
 
+def backup_dir(bench, name):
+    return os.path.join(BACKUP_DIR, os.path.basename(bench.path)[:-5], name)
+
+
+def backup(bench, name, d, label=None):
+    """Runs the component's backup action into its backup folder; returns the tool's reply with
+    the file. d is the component's resolve result."""
+    action = bench.type(name).get("actions", {}).get("backup")
+    if not action:
+        raise ToolError(f"{name} ({bench.components[name]['type']}) has no backup action")
+    os.makedirs(backup_dir(bench, name), exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(backup_dir(bench, name), stamp + (f"-{label}" if label else "") + ".json")
+    r = run_tool(bench, name, d, ["-j", action, "-o", path], timeout=120)
+    if "error" in r:
+        raise ToolError(f"{name}: backup failed: {r['error']}")
+    return {**r, "file": path}
+
+
+def backups(bench, name):
+    folder = backup_dir(bench, name)
+    return sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".json")) if os.path.isdir(folder) else []
+
+
+def backup_before_flash(bench, name, d, args, out):
+    """lab update's backup before flashing, when the type has one (--no-backup skips it)."""
+    if "backup" in bench.type(name).get("actions", {}) and not args.no_backup:
+        out["backup"] = backup(bench, name, d, "before-update")["file"]
+
+
+def restore_changes(r):
+    """The values a tool's restore reply lists (zt: settings, menu_rows; nanovna: to_change or
+    changed as a dict; tinysa: a list), as text lines."""
+    lines = []
+    for key in ("settings", "menu_rows", "to_change", "changed"):
+        v = r.get(key)
+        if isinstance(v, dict):
+            lines += [f"{k}: {x['now']} -> {x['backup']}" if isinstance(x, dict) and "now" in x else f"{k}: {x}"
+                      for k, x in v.items()]
+        elif isinstance(v, list):
+            lines += [f"{c.get('setting') or c['menu'] + ' ' + c['row']}: {c['now']} -> {c['backup']}"
+                      if isinstance(c, dict) else str(c) for c in v]
+    return lines
+
+
+def compare_backup(bench, name, out):
+    """After an update: what differs from the backup ('restore' without --yes)."""
+    if out.get("backup"):
+        d = resolve(bench, name, usb_devices(), probe=False)
+        r = run_tool(bench, name, d, ["-j", bench.type(name)["actions"]["restore"], out["backup"]], timeout=120)
+        out["differs_from_backup"] = r
+
+
 def update_tool(bench, name, args):
     """[update] method = "tool": the tool installs a firmware file (zt update FILE)."""
     up = bench.type(name)["update"]
@@ -662,11 +717,15 @@ def update_tool(bench, name, args):
     path = firmware_file(bench, name, d, args, out)
     if not path:
         return out
+    if args.yes:
+        backup_before_flash(bench, name, d, args, out)
     cmd = shlex.split(up["command"].replace("{file}", path))
     r = run_tool(bench, name, d, ["-j"] + cmd + (["--yes"] if args.yes else []), timeout=UPDATE_TIMEOUT)
     if "error" in r:
         raise ToolError(f"{name}: {r['error']}")
     out["tool"] = r
+    if r.get("updated"):
+        compare_backup(bench, name, out)
     return out
 
 
@@ -738,6 +797,7 @@ def update_dfu(bench, name, args):
         raise ToolError(f"{path}: dfu-util writes a raw .bin at {up['address']}; give the .bin of the release")
     if not path or not args.yes:
         return out
+    backup_before_flash(bench, name, d, args, out)
     if dfu_devices():
         raise ToolError(f"a device is already in DFU mode ({DFU_ID}): power-cycle it first, so the right one is flashed")
     r = run_tool(bench, name, d, ["-j"] + shlex.split(up["enter"]))
@@ -761,6 +821,7 @@ def update_dfu(bench, name, args):
     out.update(updated=True, installed=back.get("firmware"))
     if out.get("available") and version_key(back.get("firmware")) != version_key(out["available"]):
         raise ToolError(f"{name} came back with firmware {back.get('firmware')}, not {out['available']}")
+    compare_backup(bench, name, out)
     return out
 
 
@@ -1378,6 +1439,10 @@ def cmd_update(bench, args):
                 line += f", newest release {u['available']}" + (" (a prerelease)" if u["prerelease"] else "") \
                         + f" on the {u['channel']} channel" + \
                         {True: ", newer", False: ", not newer"}.get(u["newer"], "")
+            if u.get("backup"):
+                diff = restore_changes(u.get("differs_from_backup", {}))
+                line += f"; backup {u['backup']}" + (f"; {len(diff)} values differ from it (lab restore "
+                                                    f"{u['component']} --yes)" if diff else "; settings kept")
             if "skipped" in u:
                 line += f"; skipped: {u['skipped']}"
             elif "tool" in u:
@@ -1394,6 +1459,51 @@ def cmd_update(bench, args):
     if not args.yes:
         text.append("lab update ... --yes installs it (only when the user asked)")
     emit(args, out, "\n".join(text))
+
+
+def cmd_backup(bench, args):
+    names = [args.name] if args.name else [n for n in bench.components if "backup" in bench.type(n).get("actions", {})]
+    devices, out = usb_devices(), []
+    for n in names:
+        if n not in bench.components:
+            raise ToolError(f"no component {n!r} in {bench.path}")
+        d = resolve(bench, n, devices, probe=False)
+        if d["state"] != "connected":
+            if args.name:
+                raise ToolError(f"{n} is {d['state']}: {d.get('detail', '')}")
+            out.append({"component": n, "skipped": d["state"]})
+            continue
+        out.append({"component": n, **backup(bench, n, d, args.label)})
+    emit(args, {"bench": bench.path, "backups": out},
+         "\n".join(f"{b['component']}: " + (f"skipped ({b['skipped']})" if "skipped" in b else b["file"]) for b in out)
+         or "no component has a backup action")
+
+
+def cmd_restore(bench, args):
+    if args.name not in bench.components:
+        raise ToolError(f"no component {args.name!r} in {bench.path}")
+    files = backups(bench, args.name)
+    if args.list:
+        emit(args, {"component": args.name, "backups": files}, "\n".join(files) or f"no backups of {args.name}")
+        return 0
+    action = bench.type(args.name).get("actions", {}).get("restore")
+    if not action:
+        raise ToolError(f"{args.name} ({bench.components[args.name]['type']}) has no restore action")
+    path = os.path.abspath(args.file) if args.file else (files[-1] if files else None)
+    if not path:
+        raise ToolError(f"no backups of {args.name} in {backup_dir(bench, args.name)} (lab backup {args.name})")
+    d = resolve(bench, args.name, usb_devices(), probe=False)
+    if d["state"] != "connected":
+        raise ToolError(f"{args.name} is {d['state']}: {d.get('detail', '')}")
+    r = run_tool(bench, args.name, d, ["-j", action, path] + (["--yes"] if args.yes else []), timeout=120)
+    if "error" in r:
+        raise ToolError(f"{args.name}: {r['error']}")
+    lines = restore_changes(r)
+    emit(args, {"component": args.name, "file": path, **r},
+         "\n".join([path] + (lines or ["nothing differs"])
+                   + ([str(r["calibration"])] if r.get("calibration") else [])
+                   + ([] if args.yes or not lines else ["lab restore ... --yes writes these values"])))
+    return 2 if r.get("failed") or r.get("not_applied") else 0
 
 
 def cmd_run(bench, args):
@@ -1422,6 +1532,9 @@ EXAMPLES = {
     "install": ["lab install", "lab -j install --dry-run", "lab install --uninstall"],
     "update": ["lab update meter", "lab -j update meter --channel prerelease", "lab update psu",
                "lab -j update meter --yes", "lab update meter --file OpenOSC-Firmware-ZT703S-v0.23.18.OSC --yes"],
+    "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna1 --label before-cal"],
+    "restore": ["lab restore meter", "lab -j restore meter --yes", "lab restore meter --list",
+                "lab restore nanovna1 --file vna.json --yes"],
     "run": ["lab run psu -j read", "lab run meter -j dmm -f vdc", "lab run psu -j info"],
     "guide": ["lab guide"],
     "commands": ["lab commands", "lab -j commands"],
@@ -1495,6 +1608,13 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
             url, file, skipped, updated, tool (the tool's own reply), verify}]
   Without --yes it only checks: nothing is downloaded or flashed. --channel prerelease includes
   prereleases; --file installs a given file; --force installs a release that is not newer.
+  With --yes it first backs the component up (backup: the file; --no-backup skips it) and after
+  the update compares it with that backup (differs_from_backup: the tool's restore dry run).
+
+## Backups
+  lab backup [NAME] runs the tools' backup into ~/.local/share/ai-ee-lab/backups/<bench>/<name>/.
+  lab restore NAME lists what differs from the newest backup (--file another, --list all);
+  --yes writes it. Restore after an update reset settings, or when the user asks.
 
 ## Workflows
   "what is on the bench?"            lab -j status
@@ -1505,6 +1625,7 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   "can I plug the meter into USB?"   lab -j check --all-connected
   "is the supply's mains on?"        lab -j power psu status
   "is there newer firmware?"         lab -j update meter (also nanovna1, psu for its bridge)
+  "save the settings / calibration"  lab backup (all) or lab backup NAME
   "power-cycle the supply" / "the    lab -j power psu cycle --yes (only on request); check
    supply tripped"                   read.status afterwards, report it if the output is not off
   "read the supply / the meter"      lab run psu -j read / lab run meter -j dmm
@@ -1535,7 +1656,8 @@ SKILL_DESCRIPTION = (
     "what is permanently wired to what, ground links and ground loops through USB (lab check), "
     "probes clipped on for a session (lab wire), switching a component's mains or power-cycling it "
     "through the relay or smart plug wired to it (lab power), firmware updates from GitHub releases "
-    "or a mirror (lab update), and running an instrument's tool "
+    "or a mirror (lab update) with a settings and calibration backup first, backup and restore "
+    "(lab backup, lab restore), and running an instrument's tool "
     "against the right device. Use first when the user asks what is on the bench, what is connected, how "
     "something is wired, whether probing or plugging something in makes a ground loop, before using "
     "several instruments together, wants to switch the supply's mains or power-cycle it, update "
@@ -1649,7 +1771,16 @@ def build_parser():
     s.add_argument("--channel", choices=["stable", "prerelease"],
                    help="release channel (default: the component's channel setting, else stable)")
     s.add_argument("--force", action="store_true", help="install even when the release is not newer")
-    s.add_argument("--yes", action="store_true", help="download, flash and install")
+    s.add_argument("--yes", action="store_true", help="download, flash and install (backs up first)")
+    s.add_argument("--no-backup", action="store_true", help="flash without the backup before it")
+    s = sp("backup", "save a component's settings and calibration with its tool (all that can, without NAME)")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--label", help="added to the file name, e.g. before-repair")
+    s = sp("restore", "write a backup back (the newest, or --file); without --yes shows what differs")
+    s.add_argument("name")
+    s.add_argument("--file", help="a backup file (default: the newest of this component)")
+    s.add_argument("--list", action="store_true", help="list this component's backups")
+    s.add_argument("--yes", action="store_true", help="write the values")
     s = sp("run", "run a component's tool against its device: lab run psu -j read")
     s.add_argument("name")
     s.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the tool")
@@ -1682,6 +1813,7 @@ def main(argv=None):
         bench = Bench(load_env())
         return {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "check": cmd_check,
                 "wire": cmd_wire, "power": cmd_power, "install": cmd_install, "update": cmd_update,
+                "backup": cmd_backup, "restore": cmd_restore,
                 "run": cmd_run}[args.cmd](bench, args) or 0
     except (ToolError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError, OSError) as e:
         if args.json:

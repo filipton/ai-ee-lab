@@ -59,6 +59,8 @@ nanovna ui menu --shot m.png               # open the touch menu (then ui item N
 | `msg` | Message box on the device screen for N seconds |
 | `ui` | Touch screen: `state`, `menu`, `item N`, `tap X Y`, `type TEXT --pad P`, `close`, `touchcal` (`--yes`), `touchtest`; `--shot` saves a screenshot after the action |
 | `reset` | Reboot (waits for the device to come back), or `--dfu` for the flash bootloader (needs `--yes`) |
+| `backup [-o FILE]` | Sweep, bandwidth, power, delay, smoothing, hardware tuning and the five calibration arrays (`data 2`-`6` with `frequencies`) as JSON |
+| `restore FILE [--yes]` | Writes back the backup's settings that differ (hardware tuning included); the firmware has no command that writes calibration data, so a lost calibration is reported and needs `cal` again |
 | `raw` | Text shell commands (`help` lists them) |
 
 Global options: `-j/--json`, `-p/--port` (or env `NANOVNA_PORT`), `-v/--verbose`, `--timeout`.
@@ -167,6 +169,10 @@ renormalization, calibration load R, SD card saving, marker search/tracking, USB
   sends anything else, including `clearconfig` and `reset`.
 
 ## Tested
+
+2026-12-06, `backup` (101 points of all five calibration arrays) and `restore`: bandwidth and
+electrical delay changed, the dry run listed both, `--yes` set them back, a second run found
+nothing.
 
 On a NanoVNA-H, firmware 1.2.50 (build May 16 2026), ports open, calibration loaded, a tinySA on
 the same PC: `find` (tinySA skipped), `info`, `status`, `scan` (1, 101, 401 points, `.s1p`),

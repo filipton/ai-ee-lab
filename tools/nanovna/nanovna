@@ -1018,7 +1018,8 @@ def cmd_shot(dev, args):
     emit(args, {"file": os.path.abspath(path), "width": w, "height": h}, path)
 
 
-def cmd_set(dev, args):
+def apply_set(dev, args):
+    """The settings of 'nanovna set' (args as its parser makes them): (applied values, not applied)."""
     before = status(dev)
     want = {}
     cmds = []
@@ -1081,7 +1082,76 @@ def cmd_set(dev, args):
                                "if_offset_hz", "tcxo_hz", "vbat_offset_mv")}
     if bad:
         d["not_applied"] = bad
+    return d, bad
+
+
+def cmd_set(dev, args):
+    d, bad = apply_set(dev, args)
     emit(args, d)
+    return 2 if bad else 0
+
+
+# Calibration slots (nanovna.h CAL_* / ETERM_*): raw standards while calibrating, error terms after
+# 'cal done'. The firmware reads them with 'data 2..6' and has no command that writes them.
+CAL_SLOTS = ["load_ed", "open_es", "short_er", "thru_et", "isoln_ex"]
+# status field -> 'nanovna set' option; the last four are hardware tuning
+RESTORE_FIELDS = {"start_hz": "start", "stop_hz": "stop", "points": "points", "bandwidth_hz": "bandwidth",
+                  "power": "power", "edelay_s": "edelay", "s21_offset_db": "s21_offset", "smooth": "smooth",
+                  "harmonic_threshold_hz": "threshold", "if_offset_hz": "if_offset", "tcxo_hz": "tcxo",
+                  "vbat_offset_mv": "vbat_offset"}
+
+
+def cmd_backup(dev, args):
+    st = status(dev)
+    cal = {"terms": st["cal_terms"], "applied": st["cal_applied"],
+           "frequencies_hz": [int(x) for x in dev.cmd("frequencies") if x.strip().isdigit()]}
+    for i, name in enumerate(CAL_SLOTS):
+        cal[name] = [[float(v) for v in ln.split()[:2]] for ln in dev.cmd(f"data {i + 2}") if len(ln.split()) >= 2]
+    d = {"tool": TOOL, "model": dev.info.get("board"), "serial": None, "firmware": dev.info.get("version"),
+         "time": now_iso(), "status": st, "calibration": cal}
+    if args.output and args.output != "-":
+        with open(args.output, "w") as f:
+            json.dump(d, f, indent=1)
+        emit(args, {"file": os.path.abspath(args.output), "settings": len(RESTORE_FIELDS),
+                    "calibration_points": len(cal["frequencies_hz"])},
+             f"wrote {args.output}: sweep and tuning settings, calibration arrays ({len(cal['frequencies_hz'])} points)")
+    else:
+        print(json.dumps(d) if args.json else json.dumps(d, indent=1))
+
+
+def cmd_restore(dev, args):
+    with open(args.file) as f:
+        b = json.load(f)
+    if b.get("tool") != TOOL:
+        raise ToolError(f"{args.file} is not a {TOOL} backup")
+    now = status(dev)
+    change = {k: (now.get(k), v) for k, v in b["status"].items() if k in RESTORE_FIELDS and now.get(k) != v}
+    cal_note = None
+    if b["calibration"]["terms"] and not now["cal_terms"]:
+        cal_note = ("the backup had a calibration and the device has none now: the firmware has no command "
+                    "that writes calibration data, so calibrate again (nanovna cal)")
+    if not args.yes:
+        emit(args, {"file": args.file, "to_change": {k: {"now": a, "backup": v} for k, (a, v) in change.items()},
+                    "calibration": cal_note, "restored": False},
+             "\n".join(f"{k}: {a} -> {v}" for k, (a, v) in change.items()) + (f"\n{cal_note}" if cal_note else "")
+             + "\nadd --yes to restore")
+        return 0
+    if not change:
+        emit(args, {"file": args.file, "changed": {}, "calibration": cal_note, "restored": True},
+             "nothing differs" + (f"\n{cal_note}" if cal_note else ""))
+        return 0
+    ns = argparse.Namespace(**{o: None for o in ("start", "stop", "points", "center", "span", "jog_step", "bandwidth",
+                                                 "power", "edelay", "s21_offset", "measure", "smooth", "transform",
+                                                 "td_func", "td_window", "if_offset", "threshold", "tcxo",
+                                                 "vbat_offset")}, yes=True)
+    for k, (_, v) in change.items():
+        setattr(ns, RESTORE_FIELDS[k], str(v) if k == "power" else v)
+    if any(k in change for k in ("start_hz", "stop_hz", "points")):   # a sweep is set as a whole
+        ns.start, ns.stop, ns.points = b["status"]["start_hz"], b["status"]["stop_hz"], b["status"]["points"]
+    d, bad = apply_set(dev, ns)
+    emit(args, {"file": args.file, "changed": {k: v for k, (_, v) in change.items()}, "not_applied": bad,
+                "calibration": cal_note, "restored": True},
+         f"restored {', '.join(change)}" + (f"; not applied: {bad}" if bad else "") + (f"\n{cal_note}" if cal_note else ""))
     return 2 if bad else 0
 
 
@@ -1794,6 +1864,8 @@ EXAMPLES = {
     "ui": ["nanovna -j ui state", "nanovna -j ui menu --shot m.png", "nanovna -j ui item 3 --shot m.png",
            "nanovna -j ui type 66 --pad percent", "nanovna -j ui tap 160 120", "nanovna ui close"],
     "reset": ["nanovna reset --yes", "nanovna reset --dfu --yes"],
+    "backup": ["nanovna backup -o vna.json", "nanovna -j backup"],
+    "restore": ["nanovna restore vna.json", "nanovna -j restore vna.json --yes"],
 }
 
 AGENT_GUIDE = """\
@@ -1846,6 +1918,10 @@ measure lc 14.2M -> matches[] {source_shunt, series, load_shunt: {type L|C, valu
   - trace changes make that trace the current one; marker --off on the active marker hides
     the trace header: marker 1 --on brings it back.
   - serial --connection serial turns the USB shell off until the menu sets USB or a power cycle.
+
+## Backup
+  nanovna backup -o f.json saves the settings and the calibration arrays; nanovna restore f.json
+  lists what differs, --yes writes it. Calibration data cannot be written back: recalibrate.
 
 ## Safety (do not skip)
   - Never connect the ports to a powered circuit, a transmitter or DC without a DC block and
@@ -2121,6 +2197,12 @@ def build_parser():
     s = sp("reset", "reboot the device (or enter DFU mode for flashing)")
     s.add_argument("--dfu", action="store_true", help="reboot into the DFU bootloader")
     s.add_argument("--yes", action="store_true", help="confirm the reboot")
+    s = sp("backup", "sweep, bandwidth, power, delay, hardware tuning and the calibration arrays as JSON")
+    s.add_argument("-o", "--output", help="JSON file (default: stdout)")
+    s = sp("restore", "write back the settings of a nanovna backup that differ (calibration data cannot be "
+                      "written); without --yes shows them")
+    s.add_argument("file")
+    s.add_argument("--yes", action="store_true", help="write the values, hardware tuning included")
     s = sp("raw", "send text shell commands and print the replies (see 'raw help')")
     s.add_argument("commands", nargs="+")
     return p
@@ -2131,7 +2213,8 @@ COMMANDS = {"info": cmd_info, "status": cmd_status, "scan": cmd_scan, "read": cm
             "recall": cmd_recall, "raw": cmd_raw, "tdr": cmd_tdr, "cw": cmd_cw,
             "pause": cmd_pause, "resume": cmd_resume, "trace": cmd_trace, "marker": cmd_marker,
             "config": cmd_config, "serial": cmd_serial, "time": cmd_time, "sd": cmd_sd,
-            "color": cmd_color, "msg": cmd_msg, "ui": cmd_ui, "reset": cmd_reset}
+            "color": cmd_color, "msg": cmd_msg, "ui": cmd_ui, "reset": cmd_reset, "backup": cmd_backup,
+            "restore": cmd_restore}
 
 
 def main(argv=None):

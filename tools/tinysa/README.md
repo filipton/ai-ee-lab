@@ -58,6 +58,8 @@ tinysa shot screen.png                     # screenshot
 | `selftest` | Start the device self test (CAL output connected to the LOW input) |
 | `ui` | Touch menu: `open`, `menu N [N..]`, `text VALUE`, `tap X Y`, `close`, `touchcal` (`--yes`), `touchtest`; `--shot` saves a screenshot after the action |
 | `reset` | Reboot, or `--dfu` for the flash bootloader (needs `--yes`) |
+| `backup [-o FILE]` | Status (sweep, tuning), level offsets and the four correction tables as JSON |
+| `restore FILE [--yes]` | Writes back the values that differ: sweep, external gain, device id, battery offset, 10 MHz reference, zero level, level offsets, correction points. RBW, attenuation and IF are kept in the file but not restored (status cannot tell a fixed value from auto) |
 | `raw` | Text shell commands (`help` lists them) |
 
 Global options: `-j/--json`, `-p/--port` (or env `TINYSA_PORT`), `-v/--verbose`, `--timeout`.
@@ -168,6 +170,9 @@ or RESET CALIBRATION.
   bare `wait`, and sends anything else, including `clearconfig 1234` and `reset`.
 
 ## Tested
+
+2026-12-06, `backup` (level offsets, 40 correction points) and `restore`: external gain and the
+LOW level offset changed, restored with `--yes`, a second run found nothing.
 
 NanoVNA-H PORT1 (10 MHz CW, `nanovna cw 10M --on`) to the tinySA LOW input: fundamental -1.1 dBm,
 fine scan peak at 9 999 248 Hz (501 Hz steps), odd

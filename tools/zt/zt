@@ -1100,13 +1100,18 @@ def cmd_find(args):
             print(f"{x['port']}  serial {x['serial']}  {x['product']}  usb {x['location']}")
 
 
-def cmd_info(m, args):
-    cap = m.query("SYST:CAP?")
+def capabilities(m):
+    """SYST:CAP? as a dict: 'MODEL=ZT703S,DATA=WAVE;ENV' -> {'MODEL': 'ZT703S', 'DATA': ['WAVE', 'ENV']}"""
     capd = {}
-    for kv in cap.split(","):
+    for kv in m.query("SYST:CAP?").split(","):
         if "=" in kv:
             k, v = kv.split("=", 1)
             capd[k] = v.split(";") if ";" in v else v
+    return capd
+
+
+def cmd_info(m, args):
+    capd = capabilities(m)
     d = {"model": capd.get("MODEL"), "serial": m.serial_no, "firmware": m.firmware, "port": m.port,
          "mode": m.mode,
          "profile": m.profile, "capabilities": capd}
@@ -1708,6 +1713,146 @@ def cmd_cal(m, args):
     emit(args, d)
 
 
+# ---------------------------------------------------------------- backup and restore
+# Menus whose rows are the instrument's setup; colors and layouts are left out (their rows act on
+# the element selected in another row).
+BACKUP_MENUS = ["display", "ch1", "ch2", "acq", "meas", "bode", "dmm"]
+NOT_SETUP = {"LOGSTART", "CAPTURED", "LOGESTIMATE"}   # an action toggle and read-only values
+
+
+def setting_value(v):
+    """A settings.json value as SYST:SET takes it: ON/OFF, a number, or a quoted string."""
+    if isinstance(v, bool):
+        return "ON" if v else "OFF"
+    return f'"{v}"' if isinstance(v, str) else str(v)
+
+
+def read_menus(m):
+    """{menu: {row: value}} for the choice and number rows of BACKUP_MENUS, grouped by screen."""
+    out = {}
+    for screen in ("scope", "dmm"):
+        names = [n for n in BACKUP_MENUS if MENUS[n][1] == screen]
+        if not names:
+            continue
+        m.ensure(screen)
+        for n in names:
+            header = MENUS[n][0]
+            if n == "bode":   # its setup rows exist only while the Bode panel is open
+                m.must("BODE:ACT OPEN")
+            rows = {}
+            for row in menu_rows(m, n):
+                if row in NOT_SETUP:
+                    continue
+                try:
+                    r = menu_read(m, header, row)
+                except ZtError:
+                    m.errors()
+                    continue
+                if r["kind"] in ("choice", "number"):
+                    rows[row] = r["value"]
+            if n == "bode":
+                m.must("BODE:ACT EXIT")
+            out[n] = rows
+    return out
+
+
+def cmd_backup(m, args):
+    start_mode = m.mode
+    d = {"tool": "zt", "model": None, "serial": m.serial_no, "firmware": m.firmware, "time": now_iso(),
+         "mode": start_mode, "settings": {}, "menus": {}, "calibration": {}, "files": {}}
+    d["model"] = capabilities(m).get("MODEL")
+    for path in setting_keys(m, ""):
+        r = m.query(f'SYST:SET? "{path}"')
+        if r.upper() == "NAN":
+            m.errors()
+            continue
+        try:
+            d["settings"][path] = json.loads(r)
+        except ValueError:
+            d["settings"][path] = r
+    d["menus"] = read_menus(m)
+    if m.mode != start_mode:
+        m.ensure(start_mode)
+    d["calibration"] = {"state": m.query("SYST:CAL:STAT?"), "factory_format": m.query("SYST:CAL:FACT:FORM?"),
+                        "factory": m.query("SYST:CAL:FACT?")}
+    for folder in ("LOGS", "CAPTURES", "SCREENSHOTS"):
+        r = m.query(f'MMEM:CAT? "{folder}"')
+        d["files"][folder] = re.findall(r'"([^",]+)', r) if r.upper() != "NAN" else []
+    m.errors()
+    text = json.dumps(d, indent=1)
+    if args.output and args.output != "-":
+        with open(args.output, "w") as f:
+            f.write(text + "\n")
+        emit(args, {"file": os.path.abspath(args.output), "settings": len(d["settings"]),
+                    "menu_rows": sum(len(r) for r in d["menus"].values())},
+             f"wrote {args.output}: {len(d['settings'])} settings, "
+             f"{sum(len(r) for r in d['menus'].values())} menu rows, calibration record")
+    else:
+        print(text if not args.json else json.dumps(d))
+
+
+def menu_changes(m, menus, apply):
+    """Menu rows whose value differs from the backup's: [{menu, row, now, backup}]; apply=True also
+    writes them and adds 'error' where the meter refused. Returns to the screen it started on."""
+    start_mode, out = m.mode, []
+    for screen in ("scope", "dmm"):
+        names = [n for n in menus if n in MENUS and MENUS[n][1] == screen]
+        if not names:
+            continue
+        m.ensure(screen)
+        for n in names:
+            header = MENUS[n][0]
+            if n == "bode":   # its setup rows exist only while the Bode panel is open
+                m.must("BODE:ACT OPEN")
+            for row, v in menus[n].items():
+                try:
+                    now = menu_read(m, header, row).get("value")
+                except ZtError:
+                    m.errors()
+                    now = None
+                if now == v:
+                    continue
+                c = {"menu": n, "row": row, "now": now, "backup": v}
+                if apply:
+                    err = m.command(f"{header} {row},{v}")
+                    if err:
+                        c["error"] = err
+                out.append(c)
+            if n == "bode":
+                m.must("BODE:ACT EXIT")
+    if m.mode != start_mode:
+        m.ensure(start_mode)
+    return out
+
+
+def cmd_restore(m, args):
+    with open(args.file) as f:
+        b = json.load(f)
+    if b.get("tool") != "zt":
+        raise ZtError(f"{args.file} is not a zt backup")
+    if b.get("serial") != m.serial_no and not args.force:
+        raise ZtError(f"{args.file} is from meter {b.get('serial')}, this is {m.serial_no} (--force restores anyway)")
+    settings = []
+    for path, v in b.get("settings", {}).items():
+        r = m.query(f'SYST:SET? "{path}"')
+        now = json.loads(r) if r.upper() != "NAN" else None
+        if now != v:
+            c = {"setting": path, "now": now, "backup": v}
+            if args.yes:
+                err = m.command(f'SYST:SET "{path}",{setting_value(v)}')
+                if err:
+                    c["error"] = err
+            settings.append(c)
+    rows = menu_changes(m, b.get("menus", {}), args.yes)
+    failed = [c for c in settings + rows if "error" in c]
+    lines = [f"{c.get('setting') or c['menu'] + ' ' + c['row']}: {c['now']} -> {c['backup']}"
+             + (f" (failed: {c['error']})" if "error" in c else "") for c in settings + rows]
+    emit(args, {"file": args.file, "settings": settings, "menu_rows": rows, "failed": failed, "restored": args.yes},
+         "\n".join(lines or ["nothing differs"]) + ("" if args.yes or not lines else "\nadd --yes to restore"))
+    if failed:
+        sys.exit(2)
+
+
 # ---------------------------------------------------------------- firmware update
 # The procedure of OpenOSC's scripts/scpi_flash.py: Recovery installs a package uploaded over SCPI.
 UPLOAD_CHUNK = 512
@@ -1840,6 +1985,8 @@ EXAMPLES = {
     "counter": ["zt counter", "zt -j counter -c 1"],
     "sys": ["zt sys", "zt sys --power-off 0", "zt -j sys --diag"],
     "cal": ["zt -j cal"],
+    "backup": ["zt backup -o meter.json", "zt -j backup"],
+    "restore": ["zt restore meter.json", "zt -j restore meter.json --yes"],
     "update": ["zt update OpenOSC-Firmware-ZT703S-v0.23.17.OSC",
                "zt -j update OpenOSC-Firmware-ZT703S-v0.23.17.OSC --yes"],
     "gen": ["zt gen", "zt gen --func SQU --freq 1k --duty 25", "zt gen --on", "zt gen --off",
@@ -1938,6 +2085,8 @@ Always add -j for JSON. One JSON object per line; errors are {"error": "..."} wi
   - Never turn the generator on (zt gen --on) or run a Bode sweep (it drives the generator)
     unless the user asked for it.
   - zt rm deletes files on the meter: only when the user asked (needs --yes).
+  - zt backup saves settings, menu setups and the calibration record (lab update runs it before
+    flashing); zt restore FILE lists what differs, --yes writes it.
   - zt update FILE --yes installs firmware: only when the user asked for it. Without --yes it only
     checks (package version, installed version, whether Recovery can install on request).
   - Do not send SYST:REC, MMEM:UPL* or calibration (SYST:CAL*) commands through scpi.
@@ -2264,6 +2413,12 @@ def build_parser():
     s.add_argument("--diag", action="store_true", help="also stalls, boot times, performance, memory")
 
     sp("cal", "calibration status and the factory record (read only)")
+    s = sp("backup", "settings, every setup menu row (DMM, scope, channels, Bode) and the calibration record as JSON")
+    s.add_argument("-o", "--output", help="JSON file (default: stdout)")
+    s = sp("restore", "write back the settings and menu rows of a zt backup; without --yes shows what would change")
+    s.add_argument("file")
+    s.add_argument("--yes", action="store_true", help="write the values")
+    s.add_argument("--force", action="store_true", help="restore a backup of another meter")
     s = sp("update", "install an OpenOSC .OSC package over USB; without --yes only checks the file and the meter")
     s.add_argument("file", help="OpenOSC firmware package, e.g. OpenOSC-Firmware-ZT703S-v0.23.17.OSC")
     s.add_argument("--yes", action="store_true", help="upload and install (the meter restarts)")
@@ -2299,7 +2454,8 @@ def main(argv=None):
               "gen": cmd_gen, "files": cmd_files, "pull": cmd_pull, "decode": cmd_decode,
               "scpi": cmd_scpi, "menu": cmd_menu, "settings": cmd_settings, "key": cmd_key,
               "action": cmd_action, "rec": cmd_rec, "rm": cmd_rm, "bode": cmd_bode,
-              "counter": cmd_counter, "sys": cmd_sys, "cal": cmd_cal, "update": cmd_update}[args.cmd]
+              "counter": cmd_counter, "sys": cmd_sys, "cal": cmd_cal, "update": cmd_update,
+              "backup": cmd_backup, "restore": cmd_restore}[args.cmd]
         fn(m, args)
         return 0
     except ZtError as e:
