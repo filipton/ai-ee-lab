@@ -22,7 +22,7 @@ cd ~/projects/ai-ee-lab && ./install.sh kq
 kq find                          # is a USB-UART adapter visible?
 kq info                          # firmware, port
 kq read                          # voltage, current, power, mode, status
-kq set -V 5 -I 0.5               # setpoints (needs --yes while the output is on)
+kq set -V 5 -I 0.5 --yes         # setpoints; this switches the output on (see below)
 kq output on --yes               # output on
 kq output off
 kq log -d 10m -i 1 -o out.csv    # log for 10 minutes
@@ -74,17 +74,30 @@ output is off and the setpoints are the stored ones (4.3 V instead of the 1 V se
 serial `set` values are not kept. The OCP trip made with `M100000000` read as status `off`
 (voltage decaying to 0), not `trip`; `output on` gave 0 V until the cycle.
 
-After those tests (same day, several power cycles later) `01` (set voltage) with the output off
-made the output live at the new setpoint: multimeter 1.003 V, while `02` read 0 V and `kq read`
-said `off`. Frame by frame: `09 1` nothing, `01 001000` output to 1.003 V, `03`, `09 2` no change.
-It happened right after a power cycle, after a cycle with 30 s off, and after `07`+`08`. `08`
-alone does not end it; `kq output off` does (`07`+`08`, `forced_stage_ended`). Once the output
-read 0 V for about a second after `set` and rose to the setpoint some seconds later, so an `08`
-sent right after `set` does not help. Readings were sometimes 0 V / `off` and sometimes the
-setpoint / `on` while the output was live. Cause not known: it behaves like the stage forced on
-by `M`, and an `M` frame was sent before; whether `01` did this before that frame was never
-measured. Until this is understood, measure the output after `kq set` and switch it off with
-`kq output off`.
+### Set frames drive the output
+
+Measured 2026-12-06 with the ZT-703S logging the output every 0.2 s while frames were sent, the
+output off and 1 V / 50 mA set:
+
+- `01` alone (no `09` around it) puts the setpoint on the output within ~0.6 s; `03` alone after
+  ~2 s. Also right after a power cycle, after one with 30 s off, and after `07`+`08`.
+- The output flag stays off: `08` alone changes nothing, `07` then `08` switches the stage off
+  (`kq output off`, `forced_stage_ended: true`).
+- The voltage reading follows the setpoint, not the terminals: after `01 000000` it read 0 V at
+  once while the output decayed from 1 V.
+- `M000100` gave no reply and also switched the stage on (~2 s).
+- These measurements came after an `M100000000` frame had been sent; before it, `set` with the
+  output off was never measured (only its acks), so whether that frame caused it is not known.
+
+`kq set` therefore needs `--yes`, and the output has to be switched off with `kq output off`
+afterwards when it should stay off.
+
+### Output decay
+
+The output caps drain through the supply's bleed and the load only. With the multimeter as the
+load, 1 V fell to 0.15 V in ~7.5 s after `kq output off`, and the same after a 0 V setpoint
+(`01 000000`): the supply has no active pull-down. A faster discharge needs a load, such as a
+bleeder resistor across the output.
 
 `kq relay` drives the relay module on the bridge's D0 pad (see `bridge/README.md`): it sends
 `<!r1...>` (energize), `<!r0...>` (release) or `<!r?...>` (read) to the bridge, which answers
@@ -194,8 +207,8 @@ Quirks:
 
 ## Safety
 
-- `output on`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and every non-read
-  `raw` frame need `--yes`.
+- `output on`, `set`, `ovp`, `ocp`, `lock-buttons` and every non-read `raw` frame need `--yes`.
+  `set` needs it because a set frame drives the output stage also with the output off.
 - `ovp`/`ocp` with a threshold below the present output or current trip at once; an OVP trip
   can set the voltage setpoint to 0.
 - `lock-buttons` cannot be undone over serial: power-cycle the supply.
@@ -215,8 +228,8 @@ program" when every scanned port is in use (2026-12-06).
 
 On the unit above with a CH340 adapter, no load except a multimeter and a 0.1 A short.
 
-With `kq`: `find`, `info`, `read`, `set -V -I --yes` (acks), `set` refusal while the output is
-on, `panel lock/unlock`, `log` (CSV, JSON, Ctrl+C summary), `sniff`, `raw` (read frames,
+With `kq`: `find`, `info`, `read`, `set -V -I --yes` (acks; output measured 2026-12-06, see
+Set frames drive the output), `panel lock/unlock`, `log` (CSV, JSON, Ctrl+C summary), `sniff`, `raw` (read frames,
 `--yes` refusal), missing port error.
 
 Also with `kq`: `output on/off` (multimeter: 0 V when off), `output off` ending an output stage
