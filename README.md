@@ -1,7 +1,9 @@
 # ai-ee-lab
 
 AI-first command-line tools for the electronics lab: each tool drives one instrument over USB
-so that AI agents (and people) can measure, log and capture things from a terminal, with no GUI.
+so that AI agents (and people) can measure, log and capture things from a terminal.
+[`lab-gui`](gui/README.md) shows the bench in a window and drives each instrument through the
+same tools.
 
 Every tool explains itself: `<tool> guide` is a manual written for agents, `<tool> -j commands`
 lists every command as JSON, every subcommand's `-h` has examples, and `-j` gives JSON output.

@@ -4,3 +4,4 @@ __pycache__/
 !tools/**/*.csv
 .venv/
 .env
+/target/

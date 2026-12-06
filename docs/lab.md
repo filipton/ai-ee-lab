@@ -357,6 +357,10 @@ build = "cargo build --release"  # run in the tool's folder by lab install
 exe = "target/release/foo"
 ```
 
+The desktop GUI (`gui/`, Rust, [gui/README.md](../gui/README.md)) reads the bench with `lab show`
+and `lab status` and drives instruments with `lab run` and `lab power`, so it works with any tool
+that follows the conventions.
+
 ## How tools fit in
 
 Tools do not read `lab.toml`. `lab` resolves a component to a tool and its flags (`--port`,

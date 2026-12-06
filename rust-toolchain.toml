@@ -1,0 +1,3 @@
+# gpui-pre-macros uses str::trim_prefix, which nightly-2026-07-20 does not have yet
+[toolchain]
+channel = "nightly-2026-12-01"
