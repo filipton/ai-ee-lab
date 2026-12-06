@@ -887,8 +887,8 @@ def component_commands(bench, bdir, dry):
     reserved = set(os.listdir(os.path.join(REPO, "tools")))
     linked, refused = [], []
     for n in bench.components:
-        if "tool" not in bench.type(n):
-            continue
+        if bench.type(n).get("tool", {}).get("name", n) == n:
+            continue  # no tool, or named after its tool: that command is the tool itself
         why = (f"{n} is not a command name (lowercase letters, digits, - and _)" if not COMMAND_NAME.fullmatch(n)
                else f"{n} is a tool in {REPO}/tools" if n in reserved
                else claim(n, os.path.join(bdir, n), lambda t: t == LAB_EXE))
@@ -940,7 +940,8 @@ def bench_skill(bench, commands):
     for n, c in bench.components.items():
         t = bench.type(n)
         tool = t.get("tool", {}).get("name")
-        cmd = (f"`{n}` (runs `{tool}`)" if n in commands else f"`lab run {n}` (`{tool}`)") if tool else "-"
+        cmd = (f"`{n}` (runs `{tool}`)" if n in commands else f"`{tool}` or `lab run {n}`" if n == tool
+               else f"`lab run {n}` (`{tool}`)") if tool else "-"
         how = t.get("identify")
         found = (f"serial {c['serial']}" if c.get("serial") else f"USB socket {c['location']}" if c.get("location")
                  else f"through {', '.join(bench.wired_to(f'{n}.{t['reached_by']}'))}" if how == "wiring"
@@ -1210,7 +1211,7 @@ def cmd_detect(bench, args):
         lines = []
         for d in new:
             base = re.sub(r"[^a-z0-9]", "", d["types"][0].split("-")[0])
-            n = next(f"{base}{i}" for i in range(1, 100) if f"{base}{i}" not in bench.components)
+            n = next(f"{base}{i or ''}" for i in [0, *range(2, 100)] if f"{base}{i or ''}" not in bench.components)
             bench.components[n] = {"type": d["types"][0]}
             shared = d["serial"] in bench.types[d["types"][0]].get("shared_serials", [])
             key = f'serial = "{d["serial"]}"\n' if d["serial"] and not shared else ""
@@ -1532,9 +1533,9 @@ EXAMPLES = {
     "install": ["lab install", "lab -j install --dry-run", "lab install --uninstall"],
     "update": ["lab update meter", "lab -j update meter --channel prerelease", "lab update psu",
                "lab -j update meter --yes", "lab update meter --file OpenOSC-Firmware-ZT703S-v0.23.18.OSC --yes"],
-    "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna1 --label before-cal"],
+    "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna --label before-cal"],
     "restore": ["lab restore meter", "lab -j restore meter --yes", "lab restore meter --list",
-                "lab restore nanovna1 --file vna.json --yes"],
+                "lab restore nanovna --file vna.json --yes"],
     "run": ["lab run psu -j read", "lab run meter -j dmm -f vdc", "lab run psu -j info"],
     "guide": ["lab guide"],
     "commands": ["lab commands", "lab -j commands"],
@@ -1624,7 +1625,7 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
                                      before the user clips on; lab wire rm after
   "can I plug the meter into USB?"   lab -j check --all-connected
   "is the supply's mains on?"        lab -j power psu status
-  "is there newer firmware?"         lab -j update meter (also nanovna1, psu for its bridge)
+  "is there newer firmware?"         lab -j update meter (also nanovna, psu for its bridge)
   "save the settings / calibration"  lab backup (all) or lab backup NAME
   "power-cycle the supply" / "the    lab -j power psu cycle --yes (only on request); check
    supply tripped"                   read.status afterwards, report it if the output is not off

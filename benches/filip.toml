@@ -28,9 +28,9 @@ to = "psu.mains"
 from = "bridge1.uart"
 to = "psu.ttl"
 
-[tinysa1]
+[tinysa]
 type = "tinysa"
 serial = "2052325C2033"
 
-[nanovna1]
+[nanovna]
 type = "nanovna"

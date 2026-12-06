@@ -288,7 +288,8 @@ on their own. What a device cannot take back (NanoVNA calibration arrays) is sav
 `kq -p <psu's /dev/serial/by-id path> read`, `psu2 read` the second supply. Before linking, it checks the name
 against every command on PATH (`command -v`) and its own links; on a clash it refuses and names
 the program that has the name, so the component can be renamed. The tool commands (`kq`, `zt`)
-stay as they are.
+stay as they are; a component named after its own tool (`tinysa` of type tinysa) gets no link,
+since the tool finds the single device itself.
 
 ## Languages
 

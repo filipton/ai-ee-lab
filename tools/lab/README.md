@@ -140,7 +140,8 @@ port with a `switch` on the way counts, nearest first.
 `~/.local/bin`): a link to lab, which runs as `lab run NAME` when called by that name, so
 `psu -j read` is `kq -p <psu's port> -j read` and `meter -j dmm` is `zt --serial <serial> -j dmm`.
 It refuses a name that is not a command name (lowercase letters, digits, `-`, `_`), a tool in
-`tools/`, or a name `command -v` finds elsewhere, and says what has it. Links of components no
+`tools/`, or a name `command -v` finds elsewhere, and says what has it. A component named after its
+own tool (`nanovna` of type nanovna) gets no link: the tool finds the single device itself. Links of components no
 longer in the bench file are removed. Then it writes the `lab-bench` skill (components, commands,
 how each is found, permanent wiring, mains paths) into `SKILL_DIRS` (default `~/.claude/skills`
 and `$CLAUDE_CONFIG_DIR/skills`), marked as generated; a skill of that name it did not write is
@@ -179,13 +180,15 @@ missing component (refused with the reason); `replugged` after rebooting the bri
 answering` with real devices; `ambiguous` with simulated device lists (two NanoVNAs with serial
 400, two tinySAs with one serial: "unplug all but one").
 
-nanovna and tinysa, 2026-12-06: `detect --write` added `tinysa1` by serial and `nanovna1` without
+nanovna and tinysa, 2026-12-06: `detect --write` added `tinysa` by serial and `nanovna` without
 one (its serial is the shared "400"); the tinySA, which has the NanoVNA's USB ID, does not count
 as a second NanoVNA (product name); `status` with model and firmware from each tool's info
-(NanoVNA-H 1.2.50, tinySA v0.3ZS304 tinySA_v1.4-345-gf38c7d7).
+(NanoVNA-H 1.2.50, tinySA v0.3ZS304 tinySA_v1.4-345-gf38c7d7). The first device of a type gets
+the type name, the next one a number (`tinysa2` when `tinysa` is taken).
 
-`install`, 2026-12-06: `psu`, `bridge1`, `meter`, `tinysa1`, `nanovna1` linked and run (`psu -j
-read`, `meter -j info`, `bridge1 -j relay`, `nanovna1 -j info`, `tinysa1 -j info`); in a scratch
+`install`, 2026-12-06: `psu`, `bridge1`, `meter` linked and run (`psu -j read`, `meter -j info`,
+`bridge1 -j relay`); `tinysa` and `nanovna`, named after their tools, get no link and run as
+the tools themselves; in a scratch
 bin dir, refusals for `ls` (/usr/bin/ls), `kq` (a tool) and `Bad Name`, a removed component's
 link deleted, `--uninstall`; a throwaway type with `build`/`exe` built and linked, and a failing
 build refused; `./install.sh` running `lab install`, and `./install.sh --uninstall` removing the
@@ -202,16 +205,16 @@ fitted).
 
 `update`, 2026-12-06, checks only (nothing flashed): meter 0.23.17 against the stable and the
 prerelease channel of bve/OpenOSC (0.23.18, newer); `--file` with a 0.22.21 package (zt's check:
-Recovery installs on request); nanovna1 1.2.50 against DiSlord/NanoVNA-D (1.2.46, not newer);
-tinysa1 without a source (refused, asks for `--file`), a non-.bin file refused; psu (plan for
+Recovery installs on request); nanovna 1.2.50 against DiSlord/NanoVNA-D (1.2.46, not newer);
+tinysa without a source (refused, asks for `--file`), a non-.bin file refused; psu (plan for
 bridge1); a mirror without the repo (HTTP 404 reported) and an asset regex no release matches.
 Then with `--yes`: `lab update psu --yes` rebuilt and flashed bridge1 (3 s; `relay` answered,
 `status` reported it replugged, the supply answered through it); `lab update meter --yes` installed
 OpenOSC 0.23.18 from the stable release with a backup first, and the comparison afterwards found
-no difference. Not flashed: nanovna1 and tinysa1 run builds newer than any release (an update
+no difference. Not flashed: nanovna and tinysa run builds newer than any release (an update
 would be a downgrade). Not tested: a DFU write.
 
-`backup` and `restore`, 2026-12-06: `lab backup` for meter, tinysa1 and nanovna1; `restore` dry
+`backup` and `restore`, 2026-12-06: `lab backup` for meter, tinysa and nanovna; `restore` dry
 runs for each; `lab restore meter --yes` after changing two values; `restore psu` refused (no
 restore action).
 
