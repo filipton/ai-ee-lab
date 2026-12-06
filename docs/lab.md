@@ -200,7 +200,9 @@ serial as USB for the ZT-703S; a supply answers the firmware query (`U4.0`). The
 serial number of its own, so moving the bridge to another supply is a change to the bench file.
 
 Two identical serial-less adapters (two CH340s) are told apart only by socket; `lab check` says so,
-and `lab status` reports a component as ambiguous rather than guessing.
+and `lab status` reports a component as ambiguous rather than guessing. Some firmware gives every
+unit the same USB serial (NanoVNA-D: "400", the ChibiOS version); a type lists it in
+`shared_serials`, the bench stores no serial for it, and two plugged in at once are ambiguous.
 
 `lab status` records each device's USB bus and device number (`/sys/bus/usb/devices/*/devnum`).
 The number goes up on every enumeration, so the next `status` can report "replugged or reset since
@@ -251,7 +253,7 @@ reports an error. The same works for anything with a mains input. The bridge rel
 ## Per-component commands
 
 `lab install` puts a command named after each component on PATH: `psu read` runs
-`kq -p /dev/ttyACM0 read`, `psu2 read` the second supply. Before linking, it checks the name
+`kq -p <psu's /dev/serial/by-id path> read`, `psu2 read` the second supply. Before linking, it checks the name
 against every command on PATH (`command -v`) and its own links; on a clash it refuses and names
 the program that has the name, so the component can be renamed. The tool commands (`kq`, `zt`)
 stay as they are.
@@ -311,7 +313,7 @@ a bench file can be committed safely.
    nanovna, tinysa, ha-switch. The `identify` fields in CONVENTIONS.md and in each tool's `info`.
 2. Ground domains and `check`; `wire add/rm/list/clear`. (done)
 3. `power` through the wiring, the `ha-switch` driver, `kq relay`; then `kq power` is removed. (done)
-4. `install`: builds, per-component commands with the clash check, the bench skill.
+4. `install`: builds, per-component commands with the clash check, the bench skill. (done)
 5. `update` (kq-bridge first, then OpenOSC).
 6. `lab show --svg`: the same wiring drawn for people (below). Each component box shows its name,
    type, serial (or socket) and state (connected, disconnected), so the drawing also

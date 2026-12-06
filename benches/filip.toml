@@ -27,3 +27,10 @@ to = "psu.mains"
 [[wire]]
 from = "bridge1.uart"
 to = "psu.ttl"
+
+[tinysa1]
+type = "tinysa"
+serial = "2052325C2033"
+
+[nanovna1]
+type = "nanovna"

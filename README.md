@@ -41,6 +41,10 @@ instrument tools here) go into `~/.claude/skills` and `$CLAUDE_CONFIG_DIR/skills
 with `SKILL_DIRS="..."`). Generated skills are marked, and skills it did not write are never
 touched. Restart running Claude Code sessions to pick up new skills.
 
+With a bench chosen (`LAB_BENCH` in `.env`), the installer ends with `lab install`: a command per
+component of the bench (`psu -j read`, `meter -j dmm`), refused when the name is taken, and the
+`lab-bench` skill that tells agents in any project what is on the bench and how it is wired.
+
 Local settings (addresses, tokens) go in `.env` at the repo root: copy `.env.example`. Git
 ignores `.env`; environment variables of the same name override it.
 
@@ -86,7 +90,7 @@ ai-ee-lab/
     ├── zt/                    ZOYI ZT-703S (OpenOSC)
     ├── kq/                    KUAIQU / Nice-Power bench supply
     │   └── bridge/            isolated USB-UART bridge firmware (XIAO RP2040) and schematic
-    ├── lab/                   the bench: status, detect, show, check, wire, power, run
+    ├── lab/                   the bench: status, detect, show, check, wire, power, install, run
     ├── nanovna/               NanoVNA-H vector network analyzer
     └── tinysa/                tinySA spectrum analyzer / signal generator
 ```

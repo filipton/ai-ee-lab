@@ -7,12 +7,13 @@ how each is reached, and what is permanently wired to what. Design and roadmap: 
 |---|---|
 | Reads | `benches/<LAB_BENCH>.toml` (or `LAB_FILE`), component types in `components/*.toml`, `.env` |
 | Needs | Python 3.11+ (`tomllib`), pyserial |
-| Status | Steps 1 to 3 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire`, `power` (see Tested) |
+| Status | Steps 1 to 4 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire`, `power`, `install` (see Tested) |
 
 ## Setup
 
 Pick the bench in `.env` at the repo root: `LAB_BENCH=filip` (reads `benches/filip.toml`).
-`./install.sh lab` links the command and installs its skill.
+`./install.sh` links the tools and lab, then runs `lab install` (below). After editing the bench
+file, run `lab install` again.
 
 ## Commands
 
@@ -24,6 +25,7 @@ Pick the bench in `.env` at the repo root: `LAB_BENCH=filip` (reads `benches/fil
 | `lab check [--all-connected]` | Ground nets and issues (below); exit 2 when there is an error |
 | `lab wire add A B [--note TEXT]`, `rm A B`, `list`, `clear` | Temporary wires: a probe clipped on for this session |
 | `lab power NAME status\|on\|off\|cycle [--off-time S] [--yes]` | Mains of NAME through the switches wired upstream of its mains input (below); all but `status` need `--yes` |
+| `lab install [--dry-run] [--uninstall] [--no-skill]` | A command per component, builds, the `lab-bench` skill (below); exit 2 when something was refused |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
 
@@ -66,6 +68,13 @@ and for mains switching, on a port:
   the port is on when the state reply's `key` field equals `on_value` (the bridge relay).
 - `from = "relay.in"`: mains reaches this port from that input, so `lab power` keeps walking
   upstream past it.
+
+and for finding and installing:
+- `shared_serials = ["400"]`: USB serials the firmware gives every unit (NanoVNA-D reports the
+  ChibiOS version). `detect --write` stores no serial for them: the device is found by USB ID and
+  product name and checked with its `info`; two plugged in at once are `ambiguous`.
+- `[tool] build = "cargo build --release"`, `exe = "target/release/foo"`: `lab install` runs the
+  build in `tools/<name>` and links `exe` as `<name>`, for tools that are not a script.
 
 How components are found:
 - `usb-serial`: the USB device with the type's USB ID and the bench file's `serial`.
@@ -113,6 +122,18 @@ port with a `switch` on the way counts, nearest first.
   component to answer (its `identify` action) and run its `read` action.
 - The refusal without `--yes` and every reply list what is wired to the component's outputs.
 
+## install
+
+`lab install` links a command per component that has a tool into `BIN_DIR` (default
+`~/.local/bin`): a link to lab, which runs as `lab run NAME` when called by that name, so
+`psu -j read` is `kq -p <psu's port> -j read` and `meter -j dmm` is `zt --serial <serial> -j dmm`.
+It refuses a name that is not a command name (lowercase letters, digits, `-`, `_`), a tool in
+`tools/`, or a name `command -v` finds elsewhere, and says what has it. Links of components no
+longer in the bench file are removed. Then it writes the `lab-bench` skill (components, commands,
+how each is found, permanent wiring, mains paths) into `SKILL_DIRS` (default `~/.claude/skills`
+and `$CLAUDE_CONFIG_DIR/skills`), marked as generated; a skill of that name it did not write is
+left alone. `--uninstall` removes the component commands and the skill.
+
 ## status states
 
 `connected`, `disconnected`, `not answering` (adapter present, device silent), `ambiguous`
@@ -127,8 +148,21 @@ bridge1 and the ZT-703S by serial, plug3 on with 1.0 W), `-j status`, `status NA
 with a wrong serial (`disconnected`, also for the supply behind it), an adapter type with nothing
 plugged in, an unset `${VAR}` (`error` for that entry only), an unknown type and a wire to a
 missing component (refused with the reason); `replugged` after rebooting the bridge (1200 baud,
-`picotool reboot`), cleared on the next status. Not tested: `detect --write`, `ambiguous`,
-`mismatch`, `not answering`, nanovna and tinysa (not plugged in).
+`picotool reboot`), cleared on the next status. Not tested: `ambiguous`, `mismatch`, `not
+answering` with real devices; `ambiguous` with simulated device lists (two NanoVNAs with serial
+400, two tinySAs with one serial: "unplug all but one").
+
+nanovna and tinysa, 2026-12-06: `detect --write` added `tinysa1` by serial and `nanovna1` without
+one (its serial is the shared "400"); the tinySA, which has the NanoVNA's USB ID, does not count
+as a second NanoVNA (product name); `status` with model and firmware from each tool's info
+(NanoVNA-H 1.2.50, tinySA v0.3ZS304 tinySA_v1.4-345-gf38c7d7).
+
+`install`, 2026-12-06: `psu`, `bridge1`, `meter`, `tinysa1`, `nanovna1` linked and run (`psu -j
+read`, `meter -j info`, `bridge1 -j relay`, `nanovna1 -j info`, `tinysa1 -j info`); in a scratch
+bin dir, refusals for `ls` (/usr/bin/ls), `kq` (a tool) and `Bad Name`, a removed component's
+link deleted, `--uninstall`; a throwaway type with `build`/`exe` built and linked, and a failing
+build refused; `./install.sh` running `lab install`, and `./install.sh --uninstall` removing the
+component commands and the `lab-bench` skill.
 
 `power`, 2026-12-06: `status` on `benches/filip.toml` (plug3 on, 1 W), and on a scratch copy with
 the bridge relay between plug3 and the supply (relay read through `kq relay`: released, so on);

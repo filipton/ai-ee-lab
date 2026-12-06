@@ -4,6 +4,10 @@ name = "NanoVNA-H vector network analyzer"
 roles = ["vna"]
 identify = "usb-serial"
 usb = [{ vid = 0x0483, pid = 0x5740, product = "nanovna" }]
+# NanoVNA-D sets the USB serial to the ChibiOS kernel version (usbcfg.c vcom_string3) unless built
+# with __USB_UID__, so every unit reports "400": lab finds it by USB ID and product name, and two
+# plugged in at once are reported as ambiguous.
+shared_serials = ["400"]
 
 [tool]
 name = "nanovna"
