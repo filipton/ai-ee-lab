@@ -6,7 +6,7 @@ KUAIQU / Nice-Power bench PSU control over its TTL UART header
 |---|---|
 | Device | KUAIQU 30 V / 10 A supply from AliExpress, control PCB "BR300-CKXS REV 1.27", firmware `U4.0` |
 | Link | USB-UART adapter (CH340 tested) on the board's GND/RX/TX header (3.3 V logic), 9600 8N1, ASCII frames, no line ending |
-| Bridge | [`bridge/`](bridge/README.md): isolated XIAO RP2040 adapter (USB `1209:000b`) with no GND link to the supply; `info`, `read`, `log` tested |
+| Bridge | [`bridge/`](bridge/README.md): isolated XIAO RP2040 adapter (USB `aee1:0001`) with no GND link to the supply; `info`, `read`, `log` tested |
 | Language | Python 3, needs `pyserial` |
 | Status | Tested on one unit (see Tested) |
 
@@ -46,6 +46,7 @@ kq log -d 10m -i 1 -o out.csv    # log for 10 minutes
 | `log` | Readings over time: `-d` duration, `-i` interval, `-o` CSV, `-n` count |
 | `sniff` | Listen only, print every frame the supply sends |
 | `raw` | Send raw frames, print all replies (non-read frames need `--yes`) |
+| `power` | Mains through a Home Assistant switch or the bridge relay (`--via plug\|relay`): `status`, `on`, `off`, `cycle` (`--off-time`, default 3 s); `on`/`cycle` wait up to 30 s for the supply and read it. All but `status` need `--yes` |
 
 Global options: `-j/--json`, `-p/--port` (or env `KQ_PORT`), `-v/--verbose` (frame traffic on
 stderr), `--timeout` (reply timeout, default 3 s).
@@ -58,6 +59,30 @@ stderr), `--timeout` (reply timeout, default 3 s).
 - `log -j`: one JSON object per reading, then `{"summary": {"voltage": {...}, "current":
   {...}, "power": {...}, "status_counts", "energy_J", ...}}`
 - `log -o file.csv`: columns `time, elapsed_s, voltage_V, current_A, power_W, mode, status`
+- `power -j`: `{"time", "via": "plug"|"relay", "entity", "state": "on"|"off"|"unavailable",
+  "power"}`. `entity` is `null` for the relay; `power` in W from `sensor.<name>_power` when Home
+  Assistant has it, else `null`. `on`/`cycle` add `"supply": {"firmware", ...a read...}`.
+
+## Mains power
+
+`kq power` switches the supply's mains, either way. A power cycle is the only way over USB to
+clear an OVP/OCP trip. `--via` picks the way; without it `KQ_POWER_VIA` decides, else `plug`.
+
+- `--via plug`: the Home Assistant switch the supply is plugged into, through the REST API
+  (`/api/services/switch/turn_on|turn_off`, `/api/states/<entity>`).
+- `--via relay`: a relay module on the bridge's D0 pad, mains through its NC contact (see
+  `bridge/README.md`). kq sends `<!r1...>` (energize: mains off), `<!r0...>` or `<!r?...>`
+  (read) to the bridge, which answers with the level read back from the pad.
+
+Settings, from the environment or the repo's `.env` (template `.env.example`, `.env` is not in
+git):
+
+| Variable | Example |
+|---|---|
+| `KQ_POWER_VIA` | `plug` or `relay` |
+| `HA_URL` | `http://homeassistant.local:8123` (plug only) |
+| `HA_TOKEN` | long-lived access token, HA profile, Security (plug only) |
+| `KQ_POWER_ENTITY` | `switch.plug3`, a Tuya TS011F plug through Zigbee2MQTT (plug only) |
 
 ## Protocol notes
 
@@ -168,11 +193,20 @@ Quirks:
 - `ovp`/`ocp` with a threshold below the present output or current trip at once; an OVP trip
   can set the voltage setpoint to 0.
 - `lock-buttons` cannot be undone over serial: power-cycle the supply.
+- `power on/off/cycle` need `--yes`: they cut or restore mains, and with it the output.
 - Do not send the factory codes in normal use: `:` puts 30 V on the output and `;` 0.47 V, also
   during a trip; `I`, `L` set other levels; `M` trips OCP or switches the output stage on while
   the panel shows OFF (it survives a trip clear and a plain `08`); `G` locks up the UART.
 
 ## Tested
+
+`power --via plug` (Home Assistant 192.168.1.129, `switch.plug3`, Tuya TS011F via Zigbee2MQTT):
+`status` (text and JSON, power from `sensor.plug3_power`), the `--yes` refusal, the HTTP 401
+message for a wrong token, `cycle` (it brought back a supply whose UART had locked up; the
+output came up off).
+`power --via relay`: `status`, `on`, the `--yes` refusal and `<!r1...>`/`<!r0...>` with the D0
+pad read back, on the bridge with no relay module fitted. Not tested yet: switching mains with a
+relay.
 
 On the unit above with a CH340 adapter, no load except a multimeter and a 0.1 A short.
 

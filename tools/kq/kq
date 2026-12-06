@@ -12,6 +12,8 @@ Examples
   kq set -V 5 -I 0.5               set voltage and current limit
   kq output on --yes               switch the output on
   kq log -d 10m -i 1 -o out.csv    log readings for 10 minutes
+  kq power cycle --yes             mains off and on through a Home Assistant smart plug
+  kq power off --via relay --yes   mains off through the relay on the bridge
 
 AI agents: start with 'kq guide' (workflows, JSON fields, safety) and
 'kq -j commands' (every command and option as JSON). Add -j to any command for JSON.
@@ -26,6 +28,8 @@ import re
 import signal
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 try:
@@ -39,8 +43,9 @@ TOOL = "kq"
 # ---------------------------------------------------------------- device settings
 # The supply itself has no USB: these are common USB-UART adapters. Each candidate port is
 # confirmed with the firmware query before use.
+BRIDGE_ID = (0xaee1, 0x0001)    # KQ UART Bridge: XIAO RP2040 firmware in tools/kq/bridge
 USB_IDS = [
-    (0x1209, 0x000b),   # KQ UART Bridge: XIAO RP2040 firmware in tools/kq/bridge
+    BRIDGE_ID,
     (0x1a86, 0x7523),   # CH340
     (0x10c4, 0xea60),   # CP2102 (built into SPPS models with a USB port)
     (0x0403, 0x6001),   # FT232R
@@ -207,7 +212,7 @@ def candidate_ports():
 
 
 class Device:
-    def __init__(self, port=None, timeout=3.0, verbose=False, identify=True):
+    def __init__(self, port=None, timeout=3.0, verbose=False, identify=True, wait=0.0):
         self.timeout = timeout
         self.identify = identify
         self.verbose = verbose
@@ -215,7 +220,7 @@ class Device:
         self.port = None
         self.ident = None
         self.want_port = port or os.environ.get(ENV_PORT)
-        self.open()
+        self.open(wait)
 
     def open(self, wait=0.0):
         ports = [self.want_port] if self.want_port else [c["port"] for c in candidate_ports()]
@@ -234,7 +239,8 @@ class Device:
         if not ports:
             raise ToolError("no USB-UART adapter found (check USB, or pass --port)")
         raise ToolError("no supply answered: " + "; ".join(errors)
-                        + " (check GND/TX/RX wiring and that the supply is on)")
+                        + " (check GND/TX/RX wiring and that the supply is on; a supply whose "
+                        "UART locked up answers again after a power cycle: kq power cycle --yes)")
 
     def _connect(self, port):
         try:
@@ -390,6 +396,144 @@ def read_value(dev, tracker=None, settle=False):
 def fmt_reading(d):
     return (f"{d['status']:<4}  {d['voltage']:7.3f} V  {d['current']:6.3f} A  "
             f"{d['power']:7.3f} W  {d['mode'].upper()}")
+
+
+# ---------------------------------------------------------------- mains power
+# Mains reaches the supply through a Home Assistant switch (e.g. a Zigbee smart plug) or through
+# the NC contact of a relay driven by the bridge. Settings come from the environment, else from
+# .env at the repo root (template: .env.example).
+ENV_FILE = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", ".env"))
+PLUG_KEYS = ("HA_URL", "HA_TOKEN", "KQ_POWER_ENTITY")
+VIA_KEY = "KQ_POWER_VIA"
+PLUG_SETTLE = 10.0   # s: longest wait for the plug to report the new state
+BOOT_WAIT = 30.0     # s: longest wait for the supply to answer after mains on
+
+
+def power_config(via):
+    """Settings from .env and the environment; via (plug|relay|None) overrides KQ_POWER_VIA."""
+    cfg = {}
+    if os.path.exists(ENV_FILE):
+        with open(ENV_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    cfg[k.strip()] = v.strip().strip("\"'")
+    cfg.update({k: os.environ[k] for k in (*PLUG_KEYS, VIA_KEY) if os.environ.get(k)})
+    cfg[VIA_KEY] = via or cfg.get(VIA_KEY) or "plug"
+    if cfg[VIA_KEY] not in ("plug", "relay"):
+        raise ToolError(f"{VIA_KEY} must be plug or relay, not {cfg[VIA_KEY]!r}")
+    missing = [k for k in PLUG_KEYS if not cfg.get(k)] if cfg[VIA_KEY] == "plug" else []
+    if missing:
+        raise ToolError(f"set {', '.join(missing)} in {ENV_FILE} (template: .env.example) "
+                        "or in the environment, or use --via relay")
+    return cfg
+
+
+def ha(cfg, path, body=None):
+    """GET (body None) or POST to the Home Assistant REST API; returns the decoded JSON."""
+    req = urllib.request.Request(
+        cfg["HA_URL"].rstrip("/") + path, method="GET" if body is None else "POST",
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {cfg['HA_TOKEN']}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        hint = {401: " (check HA_TOKEN)", 404: " (check KQ_POWER_ENTITY)"}.get(e.code, "")
+        raise ToolError(f"Home Assistant {path}: HTTP {e.code} {e.reason}{hint}") from e
+    except (urllib.error.URLError, OSError) as e:
+        raise ToolError(f"Home Assistant at {cfg['HA_URL']} not reachable "
+                        f"({getattr(e, 'reason', e)})") from e
+
+
+def plug_state(cfg):
+    """Switch state, plus mains power in W from sensor.<name>_power if HA has that entity."""
+    entity = cfg["KQ_POWER_ENTITY"]
+    state = ha(cfg, f"/api/states/{entity}")["state"]
+    try:
+        power = fnum(ha(cfg, f"/api/states/sensor.{entity.split('.', 1)[1]}_power")["state"])
+    except ToolError:
+        power = None
+    return {"time": now_iso(), "via": "plug", "entity": entity, "state": state, "power": power}
+
+
+def switch_plug(cfg, on):
+    want = "on" if on else "off"
+    ha(cfg, f"/api/services/switch/turn_{want}", {"entity_id": cfg["KQ_POWER_ENTITY"]})
+    end = time.time() + PLUG_SETTLE
+    while True:
+        d = plug_state(cfg)
+        if d["state"] == want:
+            return d
+        if time.time() >= end:
+            raise ToolError(f"{d['entity']} still reports {d['state']!r} {PLUG_SETTLE:g} s "
+                            f"after turn_{want}")
+        time.sleep(0.5)
+
+
+def relay(args, level):
+    """Sends a relay frame to the bridge: level '1' energizes the relay (NC contact opens: mains
+    off), '0' releases it, '?' only reads it. Returns the mains state from the level read back."""
+    port = args.port or os.environ.get(ENV_PORT)
+    if not port:
+        bridges = [c["port"] for c in candidate_ports() if (c["vid"], c["pid"]) == BRIDGE_ID]
+        if not bridges:
+            raise ToolError("--via relay needs the KQ UART Bridge (USB aee1:0001); none found")
+        port = bridges[0]
+    dev = Device(port, timeout=args.timeout, verbose=args.verbose, identify=False)
+    try:
+        dev.send(f"<!r{level}00000002>")
+        try:
+            reply = dev.receive("r", 1.0)
+        except ToolError as e:
+            raise ToolError(f"no relay reply from {port}: not the KQ UART Bridge, or its firmware "
+                            "predates relay support (flash tools/kq/bridge)") from e
+    finally:
+        dev.close()
+    if level != "?" and reply[2] != level:
+        raise ToolError(f"relay pin D0 reads {reply[2]} after setting {level} (short on D0?)")
+    return {"time": now_iso(), "via": "relay", "entity": None,
+            "state": "off" if reply[2] == "1" else "on", "power": None}
+
+
+def mains(args, cfg, on=None):
+    """Mains state; on=True/False switches it first and waits until it reports the new state."""
+    if cfg[VIA_KEY] == "relay":
+        return relay(args, "?" if on is None else "0" if on else "1")
+    return plug_state(cfg) if on is None else switch_plug(cfg, on)
+
+
+def fmt_mains(d):
+    return (f"{d['entity'] or 'relay'}: {d['state']}"
+            + (f", {d['power']:g} W" if d["power"] is not None else ""))
+
+
+def cmd_power(args):
+    cfg = power_config(args.via)
+    if args.action == "status":
+        d = mains(args, cfg)
+        emit(args, d, fmt_mains(d))
+        return
+    if not args.yes:
+        raise ToolError(f"power {args.action} switches the supply's mains (and with it the output); "
+                        "needs --yes")
+    if args.action in ("off", "cycle"):
+        d = mains(args, cfg, False)
+        if args.action == "off":
+            emit(args, d, fmt_mains(d))
+            return
+        time.sleep(args.off_time)
+    d = mains(args, cfg, True)
+    try:
+        dev = Device(args.port, timeout=args.timeout, verbose=args.verbose, wait=BOOT_WAIT)
+    except ToolError as e:
+        raise ToolError(f"mains is on, but the supply did not answer within {BOOT_WAIT:g} s: {e}") from e
+    try:
+        d["supply"] = {"firmware": dev.ident, **read_value(dev, settle=True)}
+    finally:
+        dev.close()
+    emit(args, d, f"{fmt_mains(d)}\nsupply {d['supply']['firmware']}: {fmt_reading(d['supply'])}")
 
 
 # ---------------------------------------------------------------- commands
@@ -599,6 +743,9 @@ EXAMPLES = {
     "sniff": ["kq sniff -d 60s", "kq -j sniff -d 30s"],
     "raw": ["kq raw '<02000000000>' '<04000000000>'", "kq raw '<06000000000>' -w 1",
             "kq raw '<09100000000>' --yes"],
+    "power": ["kq power status", "kq -j power cycle --yes", "kq power cycle --off-time 10s --yes",
+              "kq -j power off --yes", "kq -j power on --yes", "kq -j power status --via relay",
+              "kq -j power cycle --via relay --yes"],
 }
 
 AGENT_GUIDE = """\
@@ -627,10 +774,24 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
   "set 5 V, 0.5 A limit"             kq -j set -V 5 -I 0.5   (needs --yes if the output is on)
   "turn the output on/off"           kq -j output on --yes / kq -j output off
   "log the load for 10 min"          kq log -d 10m -i 1 -o f.csv -q
-  "did the protection trip?"         kq -j read -> status "trip"; ask the user to clear it
+  "did the protection trip?"         kq -j read -> status "trip"; ask the user to clear it,
+                                     or (if they ask for it) kq -j power cycle --yes
+  "turn the supply off/on (mains)"   kq -j power off --yes / kq -j power on --yes
   "turn on OVP at 5 V"               kq -j ovp 5 --yes   (also: kq -j ocp 1.5 --yes)
   "keep users off the buttons"       kq -j panel lock (knobs+buttons) ... kq -j panel unlock
   "debug traffic"                    kq -j sniff -d 30s (listen only), kq raw '<02000000000>' -v
+
+## Mains power (power)
+  --via plug: Home Assistant switch that feeds the supply; HA_URL, HA_TOKEN, KQ_POWER_ENTITY come
+  from the environment or the repo's .env (template .env.example).
+  --via relay: relay module on the bridge's D0 pad, mains through its NC contact. The bridge
+  answers bridge frames itself ('<!r...>'), so no other setting is needed.
+  Default: KQ_POWER_VIA from the environment or .env, else plug.
+  JSON: via, entity (null for relay), state ("on" | "off" | "unavailable"), power (W from
+  sensor.<name>_power, null without one); on/cycle add "supply": firmware plus a reading with
+  status, once the supply answers (up to 30 s). A power cycle clears an OVP/OCP trip. Check
+  supply.status after on: report it if the output is not off.
+  The relay releases (mains on) whenever the bridge is not running: unplugged, PC off, reflash.
 
 ## Gotchas
   - set wraps the change in remote mode and returns to local; --keep-remote leaves it locked.
@@ -659,12 +820,14 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
   - Wiring: adapter at 3.3 V logic. A 5 V adapter or a ground loop through the UART GND has
     shifted the real output (multimeter 4.34 V while the supply reported 3.90 V). If readings
     and a multimeter disagree, suspect the wiring first.
-    The isolated bridge in tools/kq/bridge (USB 1209:000b) has no GND link to the supply.
+    The isolated bridge in tools/kq/bridge (USB aee1:0001) has no GND link to the supply.
 
 ## Safety (do not skip)
   - output on, set while the output is on, raw non-read frames and lock-buttons need --yes;
     only use them when the user asked for that action.
   - lock-buttons blocks OUTPUT/OVP/OCP buttons until a power cycle (no unlock command known).
+  - power on/off/cycle need --yes: they cut or restore mains to the supply and whatever is on
+    its output. Only when the user asked for it.
   - ovp/ocp need --yes: a threshold below the present output trips at once (ovp 0 = instant
     trip), and an OVP trip can reset the voltage setpoint to 0.
   - Never send other undocumented codes with raw. Measured with a DMM on this unit:
@@ -683,10 +846,11 @@ SKILL_DESCRIPTION = (
     "e.g. BR300-CKXS) over its UART header with the `kq` CLI: read output voltage, current, "
     "power, CV/CC mode and output status (on, off, OVP/OCP trip), set voltage and current "
     "limit, switch the output on/off, switch OVP/OCP on with a threshold, lock the front panel, log to "
-    "CSV, sniff serial frames. "
+    "CSV, sniff serial frames, switch its mains on/off or power-cycle it (reset a trip) through a "
+    "Home Assistant smart plug or a relay on its USB bridge. "
     "Use when the user asks to set, read, monitor or log the power supply, PSU, bench supply "
-    "or lab supply, its voltage, current or current limit, output on/off, OVP/OCP, or "
-    "mentions kq, KUAIQU, Nice-Power or BR300."
+    "or lab supply, its voltage, current or current limit, output on/off, OVP/OCP, wants to "
+    "power-cycle, reset or switch off the supply, or mentions kq, KUAIQU, Nice-Power or BR300."
 )
 
 
@@ -716,7 +880,7 @@ Most common:
 ```
 
 Safety: `output on`, `set` while the output is on, `ovp`, `ocp`, `lock-buttons` and non-read
-`raw` frames need `--yes`; use them only when the user asked for that action. Never send undocumented
+`raw` frames and `power on/off/cycle` need `--yes`; use them only when the user asked for that action. Never send undocumented
 letter codes: some change the real output voltage or the OVP/OCP state.
 README: {os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")}
 """
@@ -825,6 +989,14 @@ def build_parser():
     s.add_argument("frames", nargs="+")
     s.add_argument("-w", "--wait", type=duration, default=1.0, help="seconds to collect replies per frame")
     s.add_argument("--yes", action="store_true", help="required for anything but read frames (2, 4, 6)")
+    s = sp("power", "mains power through a Home Assistant switch (smart plug) or the bridge relay: "
+                    "status, on, off, cycle; on/cycle wait for the supply and read it (config: .env)")
+    s.add_argument("action", choices=["status", "on", "off", "cycle"])
+    s.add_argument("--via", choices=["plug", "relay"],
+                   help="Home Assistant plug or the relay on the bridge's D0 pad "
+                        "(default: KQ_POWER_VIA, else plug)")
+    s.add_argument("--off-time", type=duration, default=3.0, help="time off during cycle (default 3 s)")
+    s.add_argument("--yes", action="store_true", help="required for on, off and cycle")
     return p
 
 
@@ -839,6 +1011,9 @@ def main(argv=None):
         return 0
     dev = None
     try:
+        if args.cmd == "power":
+            cmd_power(args)
+            return 0
         dev = Device(args.port, timeout=args.timeout, verbose=args.verbose,
                      identify=args.cmd != "sniff")
         {"info": cmd_info, "read": cmd_read, "set": cmd_set, "output": cmd_output,

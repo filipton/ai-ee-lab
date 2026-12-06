@@ -40,6 +40,9 @@ instrument tools here) go into `~/.claude/skills` and `$CLAUDE_CONFIG_DIR/skills
 with `SKILL_DIRS="..."`). Generated skills are marked, and skills it did not write are never
 touched. Restart running Claude Code sessions to pick up new skills.
 
+Local settings (addresses, tokens) go in `.env` at the repo root: copy `.env.example`. Git
+ignores `.env`; environment variables of the same name override it.
+
 ## Using a tool
 
 ```sh
