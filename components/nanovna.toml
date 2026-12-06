@@ -29,3 +29,12 @@ ground = "host"
 kind = "rf"
 dir = "in"
 ground = "host"
+
+[update]
+method = "stm32-dfu"
+enter = "reset --dfu --yes"   # the firmware's 'reset dfu' shell command
+address = "0x08000000"
+
+[update.source]
+repo = "DiSlord/NanoVNA-D"
+asset = "NanoVNA[.-]H\\.v[0-9.]+\\.bin"   # release assets are named NanoVNA.H.v1.2.46.bin or NanoVNA-H.v1.2.40.bin

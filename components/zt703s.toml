@@ -37,4 +37,10 @@ dir = "out"
 ground = "probe"
 
 [update]
-method = "openosc-usb"  # MMEM:UPL, SYST:REC:INST
+method = "tool"
+command = "update {file}"   # zt update: MMEM:UPL:DATA, then SYST:REC:INST (Recovery installs it)
+
+[update.source]
+# GitHub releases API, or a mirror with the same API (Gitea/Forgejo: api = "https://host/api/v1").
+repo = "bve/OpenOSC"
+asset = "OpenOSC-Firmware-{model}-v[0-9.]+\\.OSC"   # regex; {model} is the model from zt info

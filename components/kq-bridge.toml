@@ -34,5 +34,8 @@ from = "relay.in"       # mains passes from relay.in while the contact is closed
 switch = { on = "relay 0 --yes", off = "relay 1 --yes", state = "relay", key = "relay", on_value = "released" }
 
 [update]
-method = "rp2040-uf2"   # 1200-baud reboot, then picotool load
-source = "tools/kq/bridge"
+method = "rp2040-uf2"   # built from the repo; 1200-baud reboot into BOOTSEL, then picotool load -x
+dir = "tools/kq/bridge"
+build = ["cmake -S . -B build", "cmake --build build -j"]   # needs PICO_SDK_PATH
+uf2 = "build/kq_bridge.uf2"
+verify = "relay"        # tool command that must answer after the update

@@ -19,3 +19,9 @@ ground = "host"
 kind = "rf"
 dir = "both"
 ground = "host"
+
+# The GitHub releases of erikkaashoek/tinySA carry no files after v1.1: give the .bin with --file.
+[update]
+method = "stm32-dfu"
+enter = "reset --dfu --yes"   # the firmware's 'reset dfu' shell command
+address = "0x08000000"

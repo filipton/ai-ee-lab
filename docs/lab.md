@@ -108,8 +108,11 @@ from = "relay.in"                # mains passes from relay.in
 switch = { on = "relay 0 --yes", off = "relay 1 --yes", state = "relay", key = "relay", on_value = "released" }
 
 [update]
-method = "rp2040-uf2"            # 1200-baud reboot, then picotool load
-source = "tools/kq/bridge"
+method = "rp2040-uf2"            # build from the repo, 1200-baud reboot, picotool load -x
+dir = "tools/kq/bridge"
+build = ["cmake -S . -B build", "cmake --build build -j"]
+uf2 = "build/kq_bridge.uf2"
+verify = "relay"                 # tool command that must answer afterwards
 ```
 
 ```toml
@@ -135,7 +138,12 @@ kind = "probe"
 ground = "probe"
 
 [update]
-method = "openosc-usb"           # MMEM:UPL, SYST:REC:INST
+method = "tool"                  # zt update FILE: MMEM:UPL:DATA, then SYST:REC:INST
+command = "update {file}"
+
+[update.source]                  # GitHub releases, or a mirror with the same API (api = ...)
+repo = "bve/OpenOSC"
+asset = "OpenOSC-Firmware-{model}-v[0-9.]+\\.OSC"
 ```
 
 ## Commands
@@ -148,7 +156,7 @@ method = "openosc-usb"           # MMEM:UPL, SYST:REC:INST
 | `lab check` | Ground nets through wires, type ties and USB; reports isolation bypassed, ground loops through two USB cables, probes on mains, mismatched ports, literal secrets, serial-less adapters |
 | `lab run NAME ARGS...` | Runs the component's tool against that device: `lab run psu read` -> `kq -p /dev/ttyACM0 read` |
 | `lab power NAME on\|off\|cycle --yes` | Follows `NAME.mains` upstream to the nearest switch (relay, then plug) and uses it |
-| `lab update NAME [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has) |
+| `lab update NAME [--channel stable\|prerelease] [--file F] [--force] [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has). Without `--yes` it compares the installed version with the newest release |
 | `lab wire add A B` / `rm` / `list` / `clear` | Temporary wires for this session |
 | `lab install` | Builds tools that need it, links them, adds a command per component (below), writes a bench skill (components, wiring, what is connected, which commands to use) |
 
@@ -250,6 +258,24 @@ the nearest one that answers, `on` switches all of them on, `cycle` = off, wait,
 reports an error. The same works for anything with a mains input. The bridge relay on its own is
 `kq relay [0|1]`.
 
+## Updates
+
+A type's `[update]` names the method:
+
+| Method | Does |
+|---|---|
+| `rp2040-uf2` | builds `dir` with the `build` steps, opens the port at 1200 baud (BOOTSEL), `picotool load -x uf2`, waits for the device, runs `verify` |
+| `tool` | runs the tool's `command` with the firmware file (`zt update FILE --yes`) |
+| `stm32-dfu` | runs the tool's `enter` command (`reset --dfu --yes`), `dfu-util -s <address>:leave -D file.bin`, waits for the device and checks its version |
+
+The file comes from `--file`, or from `[update.source]`: `repo` and an `asset` regex (`{model}` is
+the model the device reports) on GitHub's releases API, or on a mirror with the same API
+(Gitea/Forgejo: `api = "https://host/api/v1"`, or the component's `mirror` setting in the bench
+file); `url = "..."` for a fixed file. The channel is `stable` (no prereleases) or `prerelease`,
+from `--channel` or the component's `channel` setting. Downloads are kept in
+`~/.cache/ai-ee-lab/firmware`. Without `--yes` nothing is downloaded or flashed; with it, a release
+that is not newer than the installed firmware is skipped unless `--force`.
+
 ## Per-component commands
 
 `lab install` puts a command named after each component on PATH: `psu read` runs
@@ -314,7 +340,8 @@ a bench file can be committed safely.
 2. Ground domains and `check`; `wire add/rm/list/clear`. (done)
 3. `power` through the wiring, the `ha-switch` driver, `kq relay`; then `kq power` is removed. (done)
 4. `install`: builds, per-component commands with the clash check, the bench skill. (done)
-5. `update` (kq-bridge first, then OpenOSC).
+5. `update` (kq-bridge first, then OpenOSC). (done; also the NanoVNA and tinySA over STM32 DFU,
+   and firmware from GitHub releases or a mirror, stable or prerelease channel)
 6. `lab show --svg`: the same wiring drawn for people (below). Each component box shows its name,
    type, serial (or socket) and state (connected, disconnected), so the drawing also
    tells which physical device is which.

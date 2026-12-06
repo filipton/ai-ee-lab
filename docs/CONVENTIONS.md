@@ -91,5 +91,5 @@ The skill is **generated from the tool**, never written by hand, so it cannot dr
 - Python 3 standard library plus a minimum of dependencies (usually `pyserial`). One file per
   tool is fine; a package is fine when it grows.
 - No hard-coded paths, no telemetry, no network access unless the device is reached over the
-  network (a Home Assistant switch).
+  network (a Home Assistant switch) or `lab update` fetches firmware from the source a type names.
 - Test against the real instrument and record what was tested (README → *Tested*).

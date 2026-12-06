@@ -7,7 +7,7 @@ how each is reached, and what is permanently wired to what. Design and roadmap: 
 |---|---|
 | Reads | `benches/<LAB_BENCH>.toml` (or `LAB_FILE`), component types in `components/*.toml`, `.env` |
 | Needs | Python 3.11+ (`tomllib`), pyserial |
-| Status | Steps 1 to 4 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire`, `power`, `install` (see Tested) |
+| Status | Steps 1 to 5 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire`, `power`, `install`, `update` (see Tested) |
 
 ## Setup
 
@@ -26,6 +26,7 @@ file, run `lab install` again.
 | `lab wire add A B [--note TEXT]`, `rm A B`, `list`, `clear` | Temporary wires: a probe clipped on for this session |
 | `lab power NAME status\|on\|off\|cycle [--off-time S] [--yes]` | Mains of NAME through the switches wired upstream of its mains input (below); all but `status` need `--yes` |
 | `lab install [--dry-run] [--uninstall] [--no-skill]` | A command per component, builds, the `lab-bench` skill (below); exit 2 when something was refused |
+| `lab update NAME [--channel stable\|prerelease] [--file F] [--force] [--yes]` | Firmware of NAME and of what it is reached through; without `--yes` a version check (docs/lab.md, Updates) |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
 
@@ -134,6 +135,15 @@ how each is found, permanent wiring, mains paths) into `SKILL_DIRS` (default `~/
 and `$CLAUDE_CONFIG_DIR/skills`), marked as generated; a skill of that name it did not write is
 left alone. `--uninstall` removes the component commands and the skill.
 
+## update
+
+Methods (`[update] method`): `rp2040-uf2` (the bridge, built from the repo), `tool` (the ZT-703S:
+`zt update FILE`), `stm32-dfu` (NanoVNA, tinySA: the tool's `reset --dfu`, then `dfu-util`).
+Firmware comes from `--file` or the type's `[update.source]` (GitHub releases API or a mirror with
+the same API, asset regex, channel `stable` or `prerelease`), cached in
+`~/.cache/ai-ee-lab/firmware`. Bench settings per component: `channel`, `mirror` (API base URL).
+Needs: picotool (rp2040-uf2), dfu-util (stm32-dfu), the Pico SDK for the bridge build.
+
 ## status states
 
 `connected`, `disconnected`, `not answering` (adapter present, device silent), `ambiguous`
@@ -172,6 +182,13 @@ refused (no mains input of their own); `cycle --yes` through plug3 (supply answe
 after mains on, output off), `off --yes` (supply `not answering` in `status`), `on --yes`
 (answers, firmware U4.0, output off). Not tested: switching through the relay (no relay module
 fitted).
+
+`update`, 2026-12-06, checks only (nothing flashed): meter 0.23.17 against the stable and the
+prerelease channel of bve/OpenOSC (0.23.18, newer); `--file` with a 0.22.21 package (zt's check:
+Recovery installs on request); nanovna1 1.2.50 against DiSlord/NanoVNA-D (1.2.46, not newer);
+tinysa1 without a source (refused, asks for `--file`), a non-.bin file refused; psu (plan for
+bridge1); a mirror without the repo (HTTP 404 reported) and an asset regex no release matches.
+Not tested: any `--yes` update (bridge flash, OpenOSC install, DFU write).
 
 `check` and `wire`, 2026-12-06, bridge1 and the meter on USB: `benches/filip.toml` gives no
 issues; with `wire add meter.ch1 psu.out`, `isolation-bypassed` for bridge1 (path through the

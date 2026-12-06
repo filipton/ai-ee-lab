@@ -37,6 +37,7 @@ import signal
 import struct
 import sys
 import time
+import zlib
 from datetime import datetime, timezone
 
 try:
@@ -1707,6 +1708,96 @@ def cmd_cal(m, args):
     emit(args, d)
 
 
+# ---------------------------------------------------------------- firmware update
+# The procedure of OpenOSC's scripts/scpi_flash.py: Recovery installs a package uploaded over SCPI.
+UPLOAD_CHUNK = 512
+UPLOAD_CHECK_EVERY = 64   # chunks between error-queue checks
+
+
+def package_version(data):
+    """Firmware version inside an OpenOSC .OSC: format 2 packages wrap a format 1 image, whose
+    version string is at bytes 32-63 (package_image.py)."""
+    if data[:8] == b"OPENOSC2":
+        _, _, _, _, offset, size, crc, _ = struct.unpack_from("<8s7I", data)
+        image = data[offset:offset + size]
+        if len(image) != size or zlib.crc32(image) != crc:
+            raise ZtError("the package's image CRC does not match: damaged file")
+    elif data[:8] == b"OPENOSC1":
+        image = data
+    else:
+        raise ZtError("not an OpenOSC .OSC package (no OPENOSC1/OPENOSC2 header)")
+    return image[32:64].split(b"\0", 1)[0].decode("ascii", "replace")
+
+
+def scpi_ok(m, what):
+    errs = m.errors()
+    if errs:
+        raise ZtError(f"{what}: {'; '.join(errs)}")
+
+
+def wait_meter(serial_no, present, seconds):
+    end = time.time() + seconds
+    while any(x["serial"] == serial_no for x in find_meters()) != present:
+        if time.time() >= end:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def cmd_update(m, args):
+    name = os.path.basename(args.file)
+    if (len(name) > 47 or name.startswith(".") or not name.lower().endswith(".osc") or not name.isascii()
+            or not name.isprintable() or any(c in name for c in '/\\:*?"<>|')):
+        raise ZtError("the file name must be a plain ASCII .OSC name of up to 47 characters (Recovery's limit)")
+    with open(args.file, "rb") as f:
+        data = f.read()
+    d = {"file": args.file, "package_version": package_version(data), "installed_version": m.firmware,
+         "serial": m.serial_no, "bytes": len(data)}
+    try:
+        newer = tuple(map(int, d["package_version"].split("."))) > tuple(map(int, m.firmware.split(".")))
+    except ValueError:   # a version that is not dotted numbers
+        newer = None
+    d["newer"] = newer
+    m.write("*CLS")
+    cap = m.query("SYST:REC:INST?")   # read only; firmware without SCPI update answers NAN
+    if cap == "1,0":
+        raise ZtError("the installed Recovery does not install on request: install the current Recovery "
+                      ".ZTK once from the factory updater (hold F1 at power-on), then retry")
+    if cap != "1,1":
+        raise ZtError(f"this firmware has no SCPI update (SYST:REC:INST? answered {cap!r}): update it once "
+                      "from the Recovery menu (hold F2 at power-on)")
+    scpi_ok(m, "update preflight")
+    if not args.yes:
+        d["updated"] = False
+        emit(args, d, f"{name}: {d['package_version']}" + {True: " (newer)", False: " (not newer)"}.get(newer, "")
+                      + f", installed {d['installed_version']}; the meter can install it: add --yes to upload and install")
+        return
+    m.s.timeout = 30
+    for i, off in enumerate(range(0, len(data), UPLOAD_CHUNK)):
+        chunk = data[off:off + UPLOAD_CHUNK]
+        m.s.write(f'MMEM:UPL:DATA "{name}",{off},#{len(str(len(chunk)))}{len(chunk)}'.encode() + chunk + b"\n")
+        if i % UPLOAD_CHECK_EVERY == 0:
+            scpi_ok(m, f"upload at byte {off}")
+    receipt = m.query("MMEM:UPL:END?")
+    scpi_ok(m, "upload check")
+    if receipt != f"{len(data)},{zlib.crc32(data)}":
+        raise ZtError(f"upload receipt {receipt!r}, expected {len(data)},{zlib.crc32(data)} (bytes,CRC-32)")
+    m.write(f'SYST:REC:INST "{name}"')
+    scpi_ok(m, "install request")
+    m.close()
+    if not wait_meter(d["serial"], False, 30):
+        raise ZtError("the meter did not restart within 30 s after the install request")
+    if not wait_meter(d["serial"], True, 120):
+        raise ZtError("the meter did not come back within 120 s: its screen shows Recovery's reason "
+                      "(IMAGE REJECTED, UPDATE FAILED); MENU, START APPLICATION starts the installed firmware")
+    m.want_port, m.want_serial = None, d["serial"]
+    m.open(wait=30)
+    d.update(updated=True, installed_version=m.firmware)
+    if m.firmware != d["package_version"]:
+        raise ZtError(f"the meter came back with firmware {m.firmware}, not {d['package_version']}")
+    emit(args, d, f"updated to {m.firmware}")
+
+
 # ---------------------------------------------------------------- CLI
 
 EXAMPLES = {
@@ -1749,6 +1840,8 @@ EXAMPLES = {
     "counter": ["zt counter", "zt -j counter -c 1"],
     "sys": ["zt sys", "zt sys --power-off 0", "zt -j sys --diag"],
     "cal": ["zt -j cal"],
+    "update": ["zt update OpenOSC-Firmware-ZT703S-v0.23.17.OSC",
+               "zt -j update OpenOSC-Firmware-ZT703S-v0.23.17.OSC --yes"],
     "gen": ["zt gen", "zt gen --func SQU --freq 1k --duty 25", "zt gen --on", "zt gen --off",
             "zt gen --arb table.csv --arb-rate 20k --func ARB", "zt gen --startup OFF"],
     "scpi": ["zt scpi '*IDN?'", "zt scpi 'TRIG:STAT?' 'ACQ:SRAT?'", "zt scpi 'TRIG:SWE NORM'",
@@ -1845,7 +1938,9 @@ Always add -j for JSON. One JSON object per line; errors are {"error": "..."} wi
   - Never turn the generator on (zt gen --on) or run a Bode sweep (it drives the generator)
     unless the user asked for it.
   - zt rm deletes files on the meter: only when the user asked (needs --yes).
-  - Do not send SYST:REC, firmware (MMEM:UPL*) or calibration (SYST:CAL*) commands unless asked.
+  - zt update FILE --yes installs firmware: only when the user asked for it. Without --yes it only
+    checks (package version, installed version, whether Recovery can install on request).
+  - Do not send SYST:REC, MMEM:UPL* or calibration (SYST:CAL*) commands through scpi.
 """
 
 
@@ -2169,6 +2264,9 @@ def build_parser():
     s.add_argument("--diag", action="store_true", help="also stalls, boot times, performance, memory")
 
     sp("cal", "calibration status and the factory record (read only)")
+    s = sp("update", "install an OpenOSC .OSC package over USB; without --yes only checks the file and the meter")
+    s.add_argument("file", help="OpenOSC firmware package, e.g. OpenOSC-Firmware-ZT703S-v0.23.17.OSC")
+    s.add_argument("--yes", action="store_true", help="upload and install (the meter restarts)")
 
     s = sp("scpi", "send raw SCPI (queries end in ?; commands print 'ok' or the error)")
     s.add_argument("commands", nargs="+")
@@ -2201,7 +2299,7 @@ def main(argv=None):
               "gen": cmd_gen, "files": cmd_files, "pull": cmd_pull, "decode": cmd_decode,
               "scpi": cmd_scpi, "menu": cmd_menu, "settings": cmd_settings, "key": cmd_key,
               "action": cmd_action, "rec": cmd_rec, "rm": cmd_rm, "bode": cmd_bode,
-              "counter": cmd_counter, "sys": cmd_sys, "cal": cmd_cal}[args.cmd]
+              "counter": cmd_counter, "sys": cmd_sys, "cal": cmd_cal, "update": cmd_update}[args.cmd]
         fn(m, args)
         return 0
     except ZtError as e:

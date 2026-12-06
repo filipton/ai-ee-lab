@@ -135,6 +135,7 @@ log (firmware rule).
 | `zt key KEY [--ms 1200]` | Press a panel key: `F1-F4 MENU UP DOWN LEFT RIGHT MODE HOLD AUTO REL` |
 | `zt sys [--power-off MIN] [--display-off S] [--dim PCT] [--remote on\|off] [--clock 200\|280\|360] [--parallel on\|off] [--diag]` | Idle timers, remote mode, performance profile, parallel mode; `--diag` adds stalls, boot times, performance, memory |
 | `zt cal` | Calibration status and factory record (read only) |
+| `zt update FILE.OSC [--yes]` | Install an OpenOSC package; without `--yes` only checks the file and the meter (Recovery / firmware notes) |
 
 ### Global options
 
@@ -226,7 +227,7 @@ the OpenOSC repository; offline copies are in `~/zt703s-firmware/docs/`.
 The USB port is **not isolated** from the probe inputs: probe ground is connected to the PC's
 ground. Never measure mains or floating circuits while the meter is plugged into the PC. The
 generator output never turns on unless `zt gen --on` is given, and `zt bode run` (which drives
-it) needs `--yes`. `zt rm` needs `--yes`. Firmware update (`MMEM:UPL*`, `SYST:REC:INST`) and
+it) needs `--yes`. `zt rm` needs `--yes`. `zt update FILE --yes` installs firmware (without `--yes` it only checks);
 calibration runs (`SYST:CAL:ZERO/GAIN/INT`) are left out on purpose; `zt cal` only reads.
 
 ## Tested
@@ -248,6 +249,17 @@ values), `gen` status and `--arb` (64 codes, output stayed off), `decode --set`,
 `dmm --tc-type/--cold-junction`, unplugging USB while `rec` runs.
 
 ## Recovery / firmware notes
+
+`zt update OpenOSC-Firmware-ZT703S-vX.OSC` follows OpenOSC's `scripts/scpi_flash.py`: it reads the
+version inside the package (format 2 header, then bytes 32-63 of the image) and asks
+`SYST:REC:INST?` (read only; `1,1` = Recovery installs on request). With `--yes` it uploads the
+package in 512-byte `MMEM:UPL:DATA` blocks (error queue checked every 64), compares
+`MMEM:UPL:END?` with the size and CRC-32, sends `SYST:REC:INST "<name>"`, waits for the meter to
+leave USB (30 s) and return (120 s), and checks that the same serial reports the package's
+version. JSON: `file, package_version, installed_version, newer, serial, bytes, updated`.
+Recovery checks that the package is for this board and shows the reason on screen if it refuses.
+Tested 2026-12-06: the check without `--yes` with 0.23.17 and 0.22.21 packages on 0.23.17, and the
+file name refusal; the upload and install are not tested yet.
 
 Hold **F2** at power-on (or `zt scpi SYST:REC`) for OpenOSC Recovery; hold **F1** for the stock
 updater. Original firmware for reverting: `~/zt703s-firmware/stock/ZOYI-703S-FW-V1.6.27.ZTK`.
