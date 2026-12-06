@@ -342,7 +342,7 @@ a bench file can be committed safely.
 4. `install`: builds, per-component commands with the clash check, the bench skill. (done)
 5. `update` (kq-bridge first, then OpenOSC). (done; also the NanoVNA and tinySA over STM32 DFU,
    and firmware from GitHub releases or a mirror, stable or prerelease channel)
-6. `lab show --svg`: the same wiring drawn for people (below). Each component box shows its name,
+6. `lab show --svg FILE`: the same wiring drawn for people. (done) Each component box shows its name,
    type, serial (or socket) and state (connected, disconnected), so the drawing also
    tells which physical device is which.
 

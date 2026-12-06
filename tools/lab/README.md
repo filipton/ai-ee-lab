@@ -7,7 +7,7 @@ how each is reached, and what is permanently wired to what. Design and roadmap: 
 |---|---|
 | Reads | `benches/<LAB_BENCH>.toml` (or `LAB_FILE`), component types in `components/*.toml`, `.env` |
 | Needs | Python 3.11+ (`tomllib`), pyserial |
-| Status | Steps 1 to 5 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire`, `power`, `install`, `update` (see Tested) |
+| Status | Steps 1 to 6 of docs/lab.md: `status`, `detect`, `show`, `run`, `check`, `wire`, `power`, `install`, `update` (see Tested) |
 
 ## Setup
 
@@ -21,7 +21,7 @@ file, run `lab install` again.
 |---|---|
 | `lab status [NAME] [--no-probe]` | Every component: state, port, via, model, firmware, `replugged`. Runs each tool's `info` unless `--no-probe` |
 | `lab detect [--write]` | USB serial devices matched to types; `--write` appends new ones (one matching type) to the bench file |
-| `lab show [NAME]` | Components, their ports and what each port is wired to (temporary wires marked) |
+| `lab show [NAME] [--svg FILE]` | Components, their ports and what each port is wired to (temporary wires marked); `--svg` draws the bench (below) |
 | `lab check [--all-connected]` | Ground nets and issues (below); exit 2 when there is an error |
 | `lab wire add A B [--note TEXT]`, `rm A B`, `list`, `clear` | Temporary wires: a probe clipped on for this session |
 | `lab power NAME status\|on\|off\|cycle [--off-time S] [--yes]` | Mains of NAME through the switches wired upstream of its mains input (below); all but `status` need `--yes` |
@@ -87,6 +87,15 @@ How components are found:
 Ports are passed to tools as `/dev/serial/by-id/...` paths, which stay the same across replugs.
 `status` keeps each device's USB bus and device number in `~/.local/state/ai-ee-lab/devices.json`
 to report `replugged`.
+
+## Drawing
+
+`lab show --svg bench.svg` (`-` for stdout) draws the bench for people: the computer on the left,
+then columns that follow the wires (outputs feed inputs). Each box has the name, type, serial (or
+how it is found) and the state from a live status, with inputs on the left edge and outputs on the
+right. Wires are colored by kind (legend); temporary wires and USB links of unplugged components
+are dashed. Wires that skip a column run in lanes under the boxes. Rendered and checked with
+cairosvg on 2026-12-06 for `benches/filip.toml` and a copy with an unplugged adapter.
 
 ## check
 

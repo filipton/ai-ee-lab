@@ -23,6 +23,7 @@ Run 'lab <command> -h' for the options and examples of each command.
 """
 import argparse
 import glob
+import html
 import json
 import os
 import re
@@ -423,6 +424,153 @@ def wait_answer(bench, name):
         if d["state"] == "connected" or time.time() >= end:
             return d
         time.sleep(1)
+
+
+# ---------------------------------------------------------------- drawing
+
+KIND_COLOR = {"mains": "#c0392b", "dc": "#e67e22", "uart-ttl": "#2471a3", "usb": "#7f8c8d", "probe": "#27ae60",
+              "rf": "#8e44ad", "signal": "#16a085"}
+STATE_COLOR = {"connected": "#27ae60", "on": "#27ae60", "off": "#7f8c8d", "disconnected": "#bdc3c7",
+               "not answering": "#e67e22"}   # anything else (ambiguous, mismatch, error): red
+BOX_W, COL_GAP, ROW_GAP, PIN_H, HEAD_H, MARGIN, LANE = 270, 120, 30, 18, 62, 30, 12
+TEXT_CHARS = 40   # characters of 10 px monospace that fit in a box
+
+
+def found_by(bench, n, d):
+    c, t = bench.components[n], bench.type(n)
+    if c.get("serial"):
+        return f"serial {c['serial']}"
+    if c.get("location"):
+        return f"USB socket {c['location']}"
+    if t.get("identify") == "wiring":
+        return f"via {d.get('via') or t['reached_by']}"
+    if t.get("identify") == "driver":
+        return str(c.get("entity", ""))
+    return "USB ID"
+
+
+def draw_svg(bench, states):
+    """The bench as an SVG: a box per component (name, type, how it is found, state), ports on
+    its edges, the wires between them colored by kind, the computer with its USB links."""
+    # wires as (source port, target port, kind, dashed): outputs feed inputs, else from -> to
+    links = []
+    for w in bench.wires:
+        a, b = bench.port(w["from"], "wire"), bench.port(w["to"], "wire")
+        src, dst = (w["to"], w["from"]) if b.get("dir") == "out" or a.get("dir") == "in" else (w["from"], w["to"])
+        links.append((src, dst, a.get("kind") if a.get("kind") != "probe" else b.get("kind"), w["temporary"]))
+    for n in bench.components:
+        if "usb" in bench.type(n).get("ports", {}):
+            links.append((f"{PC}.usb", f"{n}.usb", "usb", states[n]["state"] != "connected"))
+    # columns: longest path from the components nothing feeds
+    names = [PC] + list(bench.components)
+    col = {n: 0 for n in names}
+    for _ in names:
+        for src, dst, _, _ in links:
+            a, b = split_port(src)[0], split_port(dst)[0]
+            if a != b and col[b] < col[a] + 1 <= len(names):
+                col[b] = col[a] + 1
+
+    def ports_of(n):
+        return {"usb": {"kind": "usb", "dir": "out"}} if n == PC else bench.type(n).get("ports", {})
+
+    side = {}   # port -> 'l' or 'r': the side facing what it is wired to
+    for src, dst, _, _ in links:
+        sa, sb = split_port(src)[0], split_port(dst)[0]
+        side.setdefault(src, "r" if col[sb] >= col[sa] else "l")
+        side.setdefault(dst, "l" if col[sa] <= col[sb] else "r")
+    for n in names:
+        for p, spec in ports_of(n).items():
+            side.setdefault(f"{n}.{p}", "l" if spec.get("dir") == "in" or p == "usb" else "r")
+    pos, pin = {}, {}
+    for c in sorted(set(col.values())):
+        y = MARGIN
+        for n in [m for m in names if col[m] == c]:
+            refs = [f"{n}.{p}" for p in ports_of(n)]
+            rows = max(sum(side[r] == "l" for r in refs), sum(side[r] == "r" for r in refs), 1)
+            h = HEAD_H + rows * PIN_H + 10
+            x = MARGIN + c * (BOX_W + COL_GAP)
+            pos[n] = (x, y, h)
+            for s_ in "lr":
+                for i, r in enumerate(r for r in refs if side[r] == s_):
+                    pin[r] = (x if s_ == "l" else x + BOX_W, y + HEAD_H + i * PIN_H + PIN_H / 2)
+            y += h + ROW_GAP
+    bottom = max(y + h for _, y, h in pos.values())
+    # Each wire asks for vertical lanes in column gaps. Within a gap, wires going down to the
+    # corridor under the boxes take the left lanes, direct wires the middle, wires coming up from
+    # the corridor the right: so no horizontal run lies on top of another.
+    routes, asks = [], {}
+    for src, dst, kind, dashed in links:
+        ca, cb = col[split_port(src)[0]], col[split_port(dst)[0]]
+        forward = (side[src], side[dst]) == ("r", "l")
+        if forward and cb == ca + 1:
+            need = [(ca, 1)]
+        elif forward and cb > ca + 1:
+            need = [(ca, 0), (cb - 1, 2)]
+        else:
+            need = [(ca, 1)] if side[src] == "r" else []
+        keys = [(c, rank, len(routes), i) for i, (c, rank) in enumerate(need)]
+        for k in keys:
+            asks.setdefault(k[0], []).append(k)
+        routes.append((src, dst, kind, dashed, keys, forward, ca, cb))
+    lane_x = {}
+    for c, ks in asks.items():
+        for i, k in enumerate(sorted(ks, key=lambda k: (k[1], k[2]))):
+            lane_x[k] = MARGIN + c * (BOX_W + COL_GAP) + BOX_W + ((i + 1) * LANE) % (COL_GAP - LANE)
+    below, paths = 0, []
+    for src, dst, kind, dashed, keys, forward, ca, cb in routes:
+        (x1, y1), (x2, y2) = pin[src], pin[dst]
+        if forward and cb > ca + 1:   # under the columns between
+            below += 1
+            yc = bottom + 10 + below * LANE
+            d = f"M{x1},{y1} H{lane_x[keys[0]]} V{yc} H{lane_x[keys[1]]} V{y2} H{x2}"
+        elif keys:
+            d = f"M{x1},{y1} H{lane_x[keys[0]]} V{y2} H{x2}"
+        else:   # both ends on the left side within a column: loop out to the left
+            xo = MARGIN + ca * (BOX_W + COL_GAP) - LANE
+            d = f"M{x1},{y1} H{xo} V{y2} H{x2}"
+        paths.append(f'<path d="{d}" fill="none" stroke="{KIND_COLOR.get(kind, "#555")}" stroke-width="2"'
+                     + (' stroke-dasharray="6,4"' if dashed else "") + "/>")
+    legend_rows = (len(KIND_COLOR) + 4) // 4
+    width = MARGIN * 2 + (max(col.values()) + 1) * (BOX_W + COL_GAP) - COL_GAP
+    height = bottom + 10 + below * LANE + 30 + 20 * legend_rows + MARGIN
+    e = html.escape
+
+    def fit(t):
+        return t if len(t) <= TEXT_CHARS else t[:TEXT_CHARS - 1] + "\u2026"
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+           f'viewBox="0 0 {width} {height}" font-family="DejaVu Sans Mono, monospace" font-size="12">',
+           f'<rect width="{width}" height="{height}" fill="#ffffff"/>'] + paths
+    for n, (x, y, h) in pos.items():
+        if n == PC:
+            title, sub, how, state = "computer", "USB host", "", None
+        else:
+            d = states[n]
+            title, sub, how, state = n, bench.type(n).get("name", d["type"]), found_by(bench, n, d), d["state"]
+        out.append(f'<rect x="{x}" y="{y}" width="{BOX_W}" height="{h}" rx="6" fill="#f8f9fa" stroke="#34495e"/>')
+        out.append(f'<text x="{x + 10}" y="{y + 18}" font-weight="bold" font-size="14">{e(title)}</text>')
+        out.append(f'<text x="{x + 10}" y="{y + 33}" font-size="10" fill="#555">{e(fit(sub))}</text>')
+        out.append(f'<text x="{x + 10}" y="{y + 47}" font-size="10" fill="#555">{e(fit(how))}</text>')
+        if state:
+            color = STATE_COLOR.get(state, "#c0392b")
+            out.append(f'<circle cx="{x + BOX_W - 14}" cy="{y + 14}" r="5" fill="{color}"/>')
+            out.append(f'<text x="{x + BOX_W - 24}" y="{y + 18}" font-size="10" text-anchor="end" fill="{color}">'
+                       f'{e(state)}</text>')
+        for p, spec in ports_of(n).items():
+            r = f"{n}.{p}"
+            px, py = pin[r]
+            out.append(f'<circle cx="{px}" cy="{py}" r="3.5" fill="{KIND_COLOR.get(spec.get("kind"), "#555")}"/>')
+            if n != PC:
+                left = side[r] == "l"
+                out.append(f'<text x="{px + 8 if left else px - 8}" y="{py + 4}" font-size="11"'
+                           f'{"" if left else " text-anchor=" + chr(34) + "end" + chr(34)}>{e(p)}</text>')
+    ly = height - MARGIN - 20 * legend_rows + 10
+    for i, (kind, color) in enumerate(list(KIND_COLOR.items()) + [("temporary / unplugged", "#555")]):
+        lx, lyy = MARGIN + (i % 4) * 190, ly + (i // 4) * 20
+        out.append(f'<line x1="{lx}" y1="{lyy}" x2="{lx + 30}" y2="{lyy}" stroke="{color}" stroke-width="2"'
+                   + (' stroke-dasharray="6,4"' if kind.startswith("temporary") else "") + "/>")
+        out.append(f'<text x="{lx + 38}" y="{lyy + 4}" font-size="11">{e(kind)}</text>')
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
 
 
 # ---------------------------------------------------------------- firmware updates
@@ -1020,6 +1168,21 @@ def cmd_detect(bench, args):
 
 
 def cmd_show(bench, args):
+    if args.svg:
+        devices, states = usb_devices(), {}
+        for n in bench.components:
+            try:
+                states[n] = resolve(bench, n, devices)
+            except ToolError as e:
+                states[n] = {"name": n, "type": bench.components[n]["type"], "state": "error", "detail": str(e)}
+        svg = draw_svg(bench, states)
+        if args.svg == "-":
+            sys.stdout.write(svg)
+            return
+        with open(args.svg, "w") as f:
+            f.write(svg)
+        emit(args, {"bench": bench.path, "svg": os.path.abspath(args.svg)}, f"wrote {args.svg}")
+        return
     names = [args.name] if args.name else list(bench.components)
     out = []
     for n in names:
@@ -1250,7 +1413,7 @@ def cmd_run(bench, args):
 EXAMPLES = {
     "status": ["lab status", "lab -j status", "lab -j status psu", "lab status --no-probe"],
     "detect": ["lab detect", "lab -j detect", "lab detect --write"],
-    "show": ["lab show", "lab -j show", "lab show psu"],
+    "show": ["lab show", "lab -j show", "lab show psu", "lab show --svg bench.svg"],
     "check": ["lab check", "lab -j check", "lab -j check --all-connected"],
     "wire": ["lab wire add meter.ch1 psu.out --note 'ripple at 1 A'", "lab -j wire list",
              "lab wire rm meter.ch1 psu.out", "lab wire clear"],
@@ -1336,6 +1499,7 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
 ## Workflows
   "what is on the bench?"            lab -j status
   "what is connected to the supply?" lab -j show psu   (ports -> wired_to)
+  "draw the bench" / "show me"       lab show --svg bench.svg (for people; agents read show -j)
   "can I probe X with the meter?"    lab wire add meter.ch1 X; lab -j check; read the issues
                                      before the user clips on; lab wire rm after
   "can I plug the meter into USB?"   lab -j check --all-connected
@@ -1455,8 +1619,9 @@ def build_parser():
     s.add_argument("--no-probe", action="store_true", help="only look at USB, do not run the tools' info")
     s = sp("detect", "USB serial devices matched to component types; which are not in the bench file")
     s.add_argument("--write", action="store_true", help="add new devices with one matching type to the bench file")
-    s = sp("show", "components, their ports and what each port is wired to")
+    s = sp("show", "components, their ports and what each port is wired to; --svg draws it for people")
     s.add_argument("name", nargs="?", help="one component (default: all)")
+    s.add_argument("--svg", metavar="FILE", help="write the bench as an SVG drawing (with live states); - for stdout")
     s = sp("check", "ground nets through wires and USB; isolation bypassed, ground loops, probes on mains, "
                     "port kinds, literal secrets; exit 2 when there are errors")
     s.add_argument("--all-connected", action="store_true",
