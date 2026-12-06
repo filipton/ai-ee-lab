@@ -1,0 +1,21 @@
+# A plain USB-UART adapter (CH340, CP2102, FT232R, PL2303). Not isolated: its GND ties the USB
+# host ground to whatever the UART side is wired to. A CH340 reports no USB serial, so one is
+# told apart only by its USB socket (location).
+name = "USB-UART adapter (not isolated)"
+identify = "usb-serial-or-location"
+usb = [
+    { vid = 0x1a86, pid = 0x7523 },   # CH340
+    { vid = 0x10c4, pid = 0xea60 },   # CP2102
+    { vid = 0x0403, pid = 0x6001 },   # FT232R
+    { vid = 0x067b, pid = 0x2303 },   # PL2303
+]
+
+[ports.usb]
+kind = "usb"
+ground = "host"
+
+[ports.uart]
+kind = "uart-ttl"
+dir = "both"
+ground = "host"
+provides = "serial-port"

@@ -1,0 +1,28 @@
+# KUAIQU / Nice-Power bench supply on a Borui control board, driven by kq through its TTL header.
+name = "KUAIQU / Nice-Power bench supply (Borui BR300-CKXS)"
+roles = ["supply"]
+# The protocol has no serial or model query: the supply is whatever is wired to its ttl port.
+identify = "wiring"
+reached_by = "ttl"
+
+[tool]
+name = "kq"
+args = ["-p", "{port}"]
+
+[actions]
+identify = "info"
+read = "read"
+
+[ports.mains]
+kind = "mains"
+dir = "in"
+
+[ports.out]
+kind = "dc"
+dir = "out"
+ground = "out"
+
+[ports.ttl]
+kind = "uart-ttl"
+dir = "both"
+ground = "out"          # the header GND is the output minus

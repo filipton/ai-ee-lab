@@ -28,6 +28,7 @@ Every tool must provide:
 | Examples in every `<tool> <cmd> -h` | 2–6 real, copy-pasteable invocations per subcommand (the `EXAMPLES` dict). Agents learn usage from examples faster than from option lists |
 | Top-level `<tool> -h` | Says "AI agents: start with `<tool> guide` and `<tool> -j commands`" |
 | `<tool> find` | Lists matching devices **without** opening them; `[]` with `-j` when nothing is connected |
+| `<tool> -j info` | Identifies the device. Always has `model`, `serial`, `firmware`, `port` (`null` where the device has none, e.g. a supply whose protocol has no serial query); tool-specific fields may follow. `lab` reads these fields for every component (docs/lab.md) |
 | `<tool> skill` | Prints the tool's Claude Code `SKILL.md`. `install.sh` installs it into every Claude skills dir, so agents in **any** project discover the tool from the user's request |
 
 When a command is added or changed, update `EXAMPLES`, `AGENT_GUIDE`, `SKILL_DESCRIPTION` and the
@@ -89,5 +90,6 @@ The skill is **generated from the tool**, never written by hand, so it cannot dr
 
 - Python 3 standard library plus a minimum of dependencies (usually `pyserial`). One file per
   tool is fine; a package is fine when it grows.
-- No hard-coded paths, no network access, no telemetry.
+- No hard-coded paths, no telemetry, no network access unless the device is reached over the
+  network (a Home Assistant switch).
 - Test against the real instrument and record what was tested (README → *Tested*).

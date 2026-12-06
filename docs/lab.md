@@ -1,6 +1,7 @@
 # lab: the bench as components (design)
 
-Status: design, nothing implemented yet. Decisions taken are under Decisions.
+Status: step 1 of the migration is implemented (tools/lab, components/, benches/filip.toml);
+the files there are the reference for the format. Decisions taken are under Decisions.
 
 ## Goal
 
@@ -101,10 +102,10 @@ dir = "in"
 kind = "mains"
 dir = "out"                      # closed while the relay is released
 
-[actions]
-off = "kq -p {port} relay 1"     # energize: NC opens, downstream loses mains
-on = "kq -p {port} relay 0"
-state = "kq -j -p {port} relay"
+[actions]                        # step 3: tool subcommands, run as kq -p {port} <action>
+off = "relay 1"                  # energize: NC opens, downstream loses mains
+on = "relay 0"
+state = "relay"
 
 [update]
 method = "rp2040-uf2"            # 1200-baud reboot, then picotool load

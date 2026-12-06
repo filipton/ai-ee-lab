@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""lab - the bench as components: what exists, what is connected, what is wired to what
+
+Reads a bench file (benches/<LAB_BENCH>.toml) and the component types in components/, finds each
+component on USB by its serial, and runs the component's tool against the right device.
+Design: docs/lab.md.
+
+Examples
+  lab status                       every component: connected, disconnected, answering
+  lab detect                       USB devices matched to component types, new ones marked
+  lab show                         components, ports and wires
+  lab show psu                     what each port of psu is wired to
+  lab run psu -j read              kq -p <psu's port> -j read
+
+AI agents: start with 'lab guide' (workflows, JSON fields, safety) and 'lab -j commands'
+(every command and option as JSON). Add -j to any command for JSON.
+Run 'lab <command> -h' for the options and examples of each command.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+
+try:
+    from serial.tools import list_ports
+except ImportError:
+    sys.exit("lab needs pyserial: pacman -S python-pyserial (or pip install pyserial)")
+
+TOOL = "lab"
+REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", ".."))
+TYPES_DIR = os.path.join(REPO, "components")
+BENCH_DIR = os.path.join(REPO, "benches")
+ENV_FILE = os.path.join(REPO, ".env")
+STATE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                          "ai-ee-lab", "devices.json")
+BY_ID = "/dev/serial/by-id"
+TOOL_TIMEOUT = 15   # s: longest a tool's identify may take (a supply answers in under 1 s)
+
+
+class ToolError(Exception):
+    """Expected failures: printed as 'lab: msg' (or {"error": msg} with -j), exit 1."""
+
+
+def emit(args, data, text=None):
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        print(text if text is not None else json.dumps(data, indent=2, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------- bench file and types
+
+def load_env():
+    env = {}
+    if os.path.exists(ENV_FILE):
+        with open(ENV_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip().strip("\"'")
+    env.update(os.environ)
+    return env
+
+
+def expand(value, env, where):
+    """'${VAR}' -> its value from the environment or .env, '$$' -> '$'."""
+    if not isinstance(value, str):
+        return value
+
+    def sub(m):
+        if m.group(0) == "$$":
+            return "$"
+        if m.group(1) not in env:
+            raise ToolError(f"{where}: ${{{m.group(1)}}} is not set (in {ENV_FILE} or the environment)")
+        return env[m.group(1)]
+    return re.sub(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}", sub, value)
+
+
+def load_types():
+    types = {}
+    for path in sorted(glob.glob(os.path.join(TYPES_DIR, "*.toml"))):
+        with open(path, "rb") as f:
+            types[os.path.basename(path)[:-5]] = tomllib.load(f)
+    return types
+
+
+def bench_path(env):
+    if env.get("LAB_FILE"):
+        return env["LAB_FILE"]
+    if env.get("LAB_BENCH"):
+        return os.path.join(BENCH_DIR, env["LAB_BENCH"] + ".toml")
+    names = sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(BENCH_DIR, "*.toml")))
+    raise ToolError(f"no bench chosen: set LAB_BENCH in {ENV_FILE} (benches: {', '.join(names) or 'none'}) "
+                    "or LAB_FILE to a bench file")
+
+
+def split_port(ref):
+    """'bridge1.relay.nc' -> ('bridge1', 'relay.nc')"""
+    name, _, port = ref.partition(".")
+    return name, port
+
+
+class Bench:
+    def __init__(self, env):
+        self.env = env
+        self.path = bench_path(env)
+        if not os.path.exists(self.path):
+            raise ToolError(f"bench file {self.path} does not exist")
+        with open(self.path, "rb") as f:
+            raw = tomllib.load(f)
+        self.types = load_types()
+        self.wires = raw.pop("wire", [])
+        self.components = raw
+        for name, c in raw.items():
+            if not isinstance(c, dict) or "type" not in c:
+                raise ToolError(f"{self.path}: [{name}] needs a type")
+            if c["type"] not in self.types:
+                raise ToolError(f"{self.path}: [{name}] has type {c['type']!r}; known: {', '.join(self.types)}")
+        for w in self.wires:
+            for end in ("from", "to"):
+                self.port(w.get(end, ""), f"wire {w}")
+
+    def type(self, name):
+        return self.types[self.components[name]["type"]]
+
+    def setting(self, name, key):
+        return expand(self.components[name].get(key), self.env, f"[{name}] {key}")
+
+    def port(self, ref, where):
+        name, port = split_port(ref)
+        if name not in self.components:
+            raise ToolError(f"{self.path}: {where}: no component {name!r}")
+        ports = self.type(name).get("ports", {})
+        if port not in ports:
+            raise ToolError(f"{self.path}: {where}: {name} has no port {port!r} "
+                            f"(ports: {', '.join(ports)})")
+        return ports[port]
+
+    def wired_to(self, ref):
+        """Every port wired to `ref` ('psu.ttl' -> ['bridge1.uart'])."""
+        return [w["to"] if w["from"] == ref else w["from"] for w in self.wires if ref in (w["from"], w["to"])]
+
+
+# ---------------------------------------------------------------- USB devices
+
+def by_id_paths():
+    out = {}
+    for link in glob.glob(os.path.join(BY_ID, "*")):
+        out[os.path.realpath(link)] = link
+    return out
+
+
+def sysfs_numbers(location):
+    """'1-9:1.0' -> (bus, devnum) of USB device 1-9, or None."""
+    if not location:
+        return None
+    base = os.path.join("/sys/bus/usb/devices", location.split(":")[0])
+    try:
+        return int(open(os.path.join(base, "busnum")).read()), int(open(os.path.join(base, "devnum")).read())
+    except OSError:
+        return None
+
+
+def usb_devices():
+    ids = by_id_paths()
+    out = []
+    for p in list_ports.comports():
+        if p.vid is None:
+            continue
+        out.append({"port": ids.get(os.path.realpath(p.device), p.device), "tty": p.device,
+                    "vid": p.vid, "pid": p.pid, "serial": p.serial_number, "product": p.product,
+                    "manufacturer": p.manufacturer, "location": (p.location or "").split(":")[0] or None,
+                    "usb_number": sysfs_numbers(p.location)})
+    return out
+
+
+def usb_match(t, dev):
+    """True when the device has one of the type's USB IDs (and its name hint, if the type gives one)."""
+    names = f"{dev['product'] or ''} {dev['manufacturer'] or ''}".lower()
+    for u in t.get("usb", []):
+        if (u["vid"], u["pid"]) != (dev["vid"], dev["pid"]):
+            continue
+        if "manufacturer" in u and not (dev["manufacturer"] or "").startswith(u["manufacturer"]):
+            continue
+        return "product" not in u or u["product"] in names or "verify"
+    return False
+
+
+# ---------------------------------------------------------------- resolving components
+
+def find_usb(bench, name, devices):
+    """The component's USB device: {'state': ..., 'device': ...}."""
+    t, c = bench.type(name), bench.components[name]
+    hits = [d for d in devices if usb_match(t, d)]
+    serial, location = c.get("serial"), c.get("location")
+    if serial:
+        hits = [d for d in hits if d["serial"] == serial]
+    elif location:
+        hits = [d for d in hits if d["location"] == location]
+    if not hits:
+        how = f"serial {serial}" if serial else f"USB socket {location}" if location else "its USB ID"
+        return {"state": "disconnected", "detail": f"no USB device with {how}: plugged in and switched on?"}
+    if len(hits) > 1:
+        return {"state": "ambiguous", "detail": f"{len(hits)} devices match; give [{name}] a serial or location"}
+    return {"state": "connected", "device": hits[0]}
+
+
+def reached_through(bench, name):
+    """For identify = 'wiring': the component and port that provide this component's serial port."""
+    t = bench.type(name)
+    ref = f"{name}.{t['reached_by']}"
+    for other in bench.wired_to(ref):
+        o_name, o_port = split_port(other)
+        if bench.type(o_name).get("ports", {}).get(o_port, {}).get("provides") == "serial-port":
+            return o_name
+    raise ToolError(f"{name}: nothing that provides a serial port is wired to {ref}")
+
+
+def run_tool(bench, name, info, extra, capture=True):
+    t = bench.type(name)
+    argv = [t["tool"]["name"]] + [a.format(port=info.get("port"), serial=info.get("serial"))
+                                  for a in t["tool"].get("args", [])] + extra
+    if not capture:
+        os.execvp(argv[0], argv)
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": (r.stderr or r.stdout).strip() or f"{argv[0]} exited {r.returncode}"}
+
+
+def ha_state(bench, name):
+    url, token, entity = (bench.setting(name, k) for k in ("url", "token", "entity"))
+    def get(path):
+        req = urllib.request.Request(url.rstrip("/") + path, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+    try:
+        state = get(f"/api/states/{entity}")["state"]
+    except urllib.error.HTTPError as e:
+        return {"state": "error", "detail": f"Home Assistant: HTTP {e.code} {e.reason}"}
+    except (urllib.error.URLError, OSError) as e:
+        return {"state": "disconnected", "detail": f"Home Assistant at {url} not reachable ({getattr(e, 'reason', e)})"}
+    try:
+        power = float(get(f"/api/states/sensor.{entity.split('.', 1)[1]}_power")["state"])
+    except (urllib.error.URLError, OSError, ValueError, KeyError):
+        power = None
+    return {"state": state, "entity": entity, "power_w": power}
+
+
+def resolve(bench, name, devices, probe=True):
+    """Where the component is and whether it answers. Keys: name, type, state, port, serial, via,
+    model, firmware, detail (only those that apply)."""
+    t, c = bench.type(name), bench.components[name]
+    d = {"name": name, "type": c["type"]}
+    how = t.get("identify")
+    if how == "driver":
+        return {**d, **ha_state(bench, name)}
+    if how == "wiring":
+        via = reached_through(bench, name)
+        up = resolve(bench, via, devices, probe=False)
+        d.update(via=via, port=up.get("port"), serial=None)
+        if up["state"] != "connected":
+            return {**d, "state": up["state"], "detail": f"through {via}: {up.get('detail', up['state'])}"}
+    else:
+        found = find_usb(bench, name, devices)
+        if found["state"] != "connected":
+            return {**d, **{k: v for k, v in found.items() if k != "device"}}
+        dev = found["device"]
+        d.update(port=dev["port"], serial=dev["serial"], usb_number=dev["usb_number"])
+        if usb_match(t, dev) == "verify" and "identify" not in t.get("actions", {}):
+            d["detail"] = "USB ID shared with other types; not verified"
+    d["state"] = "connected"
+    if probe and "identify" in t.get("actions", {}):
+        info = run_tool(bench, name, d, ["-j", t["actions"]["identify"]])
+        if "error" in info:
+            d.update(state="not answering", detail=info["error"])
+        else:
+            d.update(model=info.get("model"), firmware=info.get("firmware"))
+            if info.get("serial") and d.get("serial") and info["serial"] != d["serial"]:
+                d.update(state="mismatch", detail=f"device reports serial {info['serial']}")
+    return d
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(bench, args):
+    devices = usb_devices()
+    names = [args.name] if args.name else list(bench.components)
+    for n in names:
+        if n not in bench.components:
+            raise ToolError(f"no component {n!r} in {bench.path}")
+    old, new = load_state(), {}
+    out = []
+    for n in names:
+        try:
+            d = resolve(bench, n, devices, probe=not args.no_probe)
+        except ToolError as e:   # one broken entry must not hide the others
+            d = {"name": n, "type": bench.components[n]["type"], "state": "error", "detail": str(e)}
+        num = d.pop("usb_number", None)
+        if num:
+            new[n] = num
+            if n in old and old[n] != list(num):
+                d["replugged"] = True   # enumerated again since the last status: unplugged, reset or reflashed
+        out.append({k: v for k, v in d.items() if v is not None})
+    save_state({**old, **new})
+    text = []
+    for d in out:
+        extra = ", ".join(f"{k} {d[k]}" for k in ("via", "model", "firmware", "power_w") if k in d)
+        text.append(f"{d['name']:<10} {d['state']:<14} {d['type']:<12} {d.get('port', '')}"
+                    + (f"  ({extra})" if extra else "") + ("  replugged" if d.get("replugged") else "")
+                    + (f"\n{'':<10} {d['detail']}" if "detail" in d else ""))
+    emit(args, {"bench": bench.path, "components": out}, "\n".join(text))
+
+
+def cmd_detect(bench, args):
+    known = {}
+    for n, c in bench.components.items():
+        if c.get("serial"):
+            known[c["serial"]] = n
+        if c.get("location"):
+            known[c["location"]] = n
+    out = []
+    for dev in usb_devices():
+        types = {n: m for n, t in bench.types.items() if (m := usb_match(t, dev))}
+        sure = [n for n, m in types.items() if m is True] or list(types)
+        out.append({"port": dev["port"], "usb_id": f"{dev['vid']:04x}:{dev['pid']:04x}", "serial": dev["serial"],
+                    "product": dev["product"], "location": dev["location"], "types": sure,
+                    "component": known.get(dev["serial"]) or known.get(dev["location"])})
+    if args.write:
+        new = [d for d in out if not d["component"] and len(d["types"]) == 1]
+        lines = []
+        for d in new:
+            base = re.sub(r"[^a-z0-9]", "", d["types"][0].split("-")[0])
+            n = next(f"{base}{i}" for i in range(1, 100) if f"{base}{i}" not in bench.components)
+            bench.components[n] = {"type": d["types"][0]}
+            key = f'serial = "{d["serial"]}"' if d["serial"] else f'location = "{d["location"]}"'
+            lines.append(f'\n[{n}]\ntype = "{d["types"][0]}"\n{key}\n')
+            d["component"], d["added"] = n, True
+        if lines:
+            with open(bench.path, "a") as f:
+                f.writelines(lines)
+    text = "\n".join(
+        f"{d['usb_id']}  {d['serial'] or '-':<26} {d['port']}\n"
+        f"           {'/'.join(d['types']) or 'no known type'}"
+        + (f" -> {d['component']}" + (" (added)" if d.get("added") else "") if d["component"]
+           else " (not in the bench file: lab detect --write adds it)" if d["types"] else "")
+        for d in out) or "no USB serial devices"
+    emit(args, {"bench": bench.path, "devices": out}, text)
+
+
+def cmd_show(bench, args):
+    names = [args.name] if args.name else list(bench.components)
+    out = []
+    for n in names:
+        if n not in bench.components:
+            raise ToolError(f"no component {n!r} in {bench.path}")
+        t, c = bench.type(n), bench.components[n]
+        ports = []
+        for p, spec in t.get("ports", {}).items():
+            ports.append({"port": p, **spec, "wired_to": bench.wired_to(f"{n}.{p}")})
+        out.append({"name": n, "type": c["type"], "type_name": t.get("name"), "roles": t.get("roles", []),
+                    "tool": t.get("tool", {}).get("name"), "note": c.get("note"),
+                    "serial": c.get("serial"), "ports": ports})
+    text = []
+    for d in out:
+        text.append(f"{d['name']} ({d['type_name']})" + (f" serial {d['serial']}" if d["serial"] else "")
+                    + (f"  - {d['note']}" if d["note"] else ""))
+        for p in d["ports"]:
+            text.append(f"  {p['port']:<10} {p.get('kind', ''):<9} {p.get('dir', ''):<5}"
+                        + (" -> " + ", ".join(p["wired_to"]) if p["wired_to"] else ""))
+    emit(args, {"bench": bench.path, "components": out, "wires": bench.wires if not args.name else
+                [w for w in bench.wires if args.name in (split_port(w["from"])[0], split_port(w["to"])[0])]},
+         "\n".join(text))
+
+
+def cmd_run(bench, args):
+    if args.name not in bench.components:
+        raise ToolError(f"no component {args.name!r} in {bench.path}")
+    t = bench.type(args.name)
+    if "tool" not in t:
+        raise ToolError(f"{args.name} ({bench.components[args.name]['type']}) has no tool")
+    d = resolve(bench, args.name, usb_devices(), probe=False)
+    if d["state"] != "connected":
+        raise ToolError(f"{args.name} is {d['state']}: {d.get('detail', '')}")
+    run_tool(bench, args.name, d, args.args, capture=False)
+
+
+# ---------------------------------------------------------------- agent interface
+
+EXAMPLES = {
+    "status": ["lab status", "lab -j status", "lab -j status psu", "lab status --no-probe"],
+    "detect": ["lab detect", "lab -j detect", "lab detect --write"],
+    "show": ["lab show", "lab -j show", "lab show psu"],
+    "run": ["lab run psu -j read", "lab run meter -j dmm -f vdc", "lab run psu -j info"],
+    "guide": ["lab guide"],
+    "commands": ["lab commands", "lab -j commands"],
+    "skill": ["lab skill"],
+}
+
+AGENT_GUIDE = """\
+# lab - agent guide
+
+The bench as components (instruments, adapters, switches), their ports and the permanent wires
+between them, from benches/<LAB_BENCH>.toml and the types in components/. Always add -j.
+Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
+
+## First steps
+  lab -j status        # every component: state, port, via, model, firmware; run this first
+  lab -j show          # components, their ports and what each port is wired to
+  lab -j detect        # USB devices, matched to types; "component": null = not in the bench file
+
+## status JSON (one entry per component)
+  state: connected      found on USB (or through what it is wired to) and answering
+         disconnected   not on USB / its adapter is not: ask the user to plug it in or switch it on
+         not answering  its adapter is there but the device is silent (switched off, wiring)
+         ambiguous      several devices match: the bench file needs a serial or location
+         mismatch       the device reports another serial than the bench file says
+         on / off       a mains switch (Home Assistant); power_w when the plug measures it
+  port: stable /dev/serial/by-id path; via: the adapter a device is reached through
+  replugged: true when the device enumerated again since the last status (unplugged, reset,
+         reflashed): its settings or a running log may have been reset
+  detail: why, and what to do
+
+## Workflows
+  "what is on the bench?"            lab -j status
+  "what is connected to the supply?" lab -j show psu   (ports -> wired_to)
+  "read the supply / the meter"      lab run psu -j read / lab run meter -j dmm
+                                     (or the tool directly with the port from status)
+  "I plugged in something new"       lab -j detect, then lab detect --write to add it
+  Anything a tool does               lab run NAME <tool arguments>; read '<tool> guide' first
+
+## Gotchas
+  - A supply has no serial of its own: it is found through the adapter wired to its ttl port.
+  - Names (psu, meter) exist only in the bench file; serials identify the devices.
+  - Wires in the bench file are permanent; probes clipped on for a session are not in it.
+
+## Safety
+  - lab run passes arguments to the tool unchanged: the tool's own --yes rules apply.
+  - Before anything that energizes an output, check lab -j show <name> for what is wired to it.
+"""
+
+SKILL_DESCRIPTION = (
+    "The user's bench as components with the `lab` CLI (ai-ee-lab): which instruments, adapters "
+    "and switches exist, which are connected or disconnected right now, their serials, ports and "
+    "what is permanently wired to what, and running an instrument's tool against the right device. "
+    "Use first when the user asks what is on the bench, what is connected, how something is wired, "
+    "before using several instruments together, or mentions lab, bench, components or wiring."
+)
+
+
+def skill_markdown(prog=TOOL):
+    return f"""---
+name: {prog}
+description: {json.dumps(SKILL_DESCRIPTION)}
+---
+
+# {prog}
+
+`{prog}` is installed on PATH. It knows the user's bench: components, how they are reached, and
+the permanent wiring between them.
+
+1. **Before the first use in a session, run `{prog} guide`** and follow it.
+2. Always pass `-j` and parse the JSON. Exit code 1 prints `{{"error": "..."}}`; read it.
+3. Start with `{prog} -j status`: a component that is `disconnected` needs the user, not retries.
+4. Exact options: `{prog} -j commands`, or `{prog} <command> -h` (with examples).
+
+Most common:
+```
+{prog} -j status
+{prog} -j show psu
+{prog} run psu -j read
+```
+
+Safety: `{prog} run` passes arguments to the instrument's tool unchanged; that tool's `--yes`
+rules apply. Check what is wired to an output (`{prog} -j show NAME`) before energizing it.
+Design: {os.path.join(REPO, "docs", "lab.md")}
+"""
+
+
+def describe_parser(p):
+    def actions(parser):
+        out = []
+        for a in parser._actions:
+            if isinstance(a, (argparse._HelpAction, argparse._SubParsersAction)):
+                continue
+            out.append({k: v for k, v in {
+                "flags": a.option_strings or None,
+                "name": a.dest if not a.option_strings else None,
+                "help": a.help,
+                "choices": list(a.choices) if a.choices else None,
+                "takes_value": a.nargs != 0 if a.option_strings else None,
+                "nargs": a.nargs if a.nargs not in (None, 0) else None,
+            }.items() if v is not None})
+        return out
+    sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+    return {"tool": p.prog, "summary": p.description, "global_options": actions(p),
+            "commands": [{"command": n, "help": s.description, "options": actions(s),
+                          "examples": EXAMPLES.get(n, [])} for n, s in sub.choices.items()],
+            "json_flag": "-j", "guide": f"{p.prog} guide"}
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog=TOOL, description=__doc__.split("\n\n")[0],
+                                epilog="\n".join(__doc__.split("\n\n")[1:]),
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-j", "--json", action="store_true", help="JSON output")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    def sp(name, help_):
+        ex = EXAMPLES.get(name)
+        return sub.add_parser(name, help=help_, description=help_,
+                              epilog=("examples:\n" + "\n".join(f"  {e}" for e in ex)) if ex else None,
+                              formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    sp("guide", "how to use lab as an AI agent: workflows, JSON fields, safety")
+    sp("commands", "every command, option and example (use -j for machine-readable JSON)")
+    sp("skill", "print the Claude Code SKILL.md for lab (install.sh installs it)")
+    s = sp("status", "every component: connected, disconnected, answering; port, via, model, firmware")
+    s.add_argument("name", nargs="?", help="one component (default: all)")
+    s.add_argument("--no-probe", action="store_true", help="only look at USB, do not run the tools' info")
+    s = sp("detect", "USB serial devices matched to component types; which are not in the bench file")
+    s.add_argument("--write", action="store_true", help="add new devices with one matching type to the bench file")
+    s = sp("show", "components, their ports and what each port is wired to")
+    s.add_argument("name", nargs="?", help="one component (default: all)")
+    s = sp("run", "run a component's tool against its device: lab run psu -j read")
+    s.add_argument("name")
+    s.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the tool")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "guide":
+        print(json.dumps({"guide": AGENT_GUIDE}) if args.json else AGENT_GUIDE, end="" if not args.json else "\n")
+        return 0
+    if args.cmd == "skill":
+        md = skill_markdown(parser.prog)
+        print(json.dumps({"skill": md}) if args.json else md, end="" if not args.json else "\n")
+        return 0
+    if args.cmd == "commands":
+        d = describe_parser(parser)
+        if args.json:
+            print(json.dumps(d))
+        else:
+            for c in d["commands"]:
+                print(f"{c['command']:<10} {c['help']}")
+        return 0
+    try:
+        bench = Bench(load_env())
+        {"status": cmd_status, "detect": cmd_detect, "show": cmd_show, "run": cmd_run}[args.cmd](bench, args)
+        return 0
+    except (ToolError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError, OSError) as e:
+        if args.json:
+            print(json.dumps({"error": str(e)}))
+        else:
+            print(f"{TOOL}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,27 @@
+# NanoVNA-H vector network analyzer, driven by nanovna. Its USB ID is shared with the tinySA:
+# the product string or the tool's info query tells them apart.
+name = "NanoVNA-H vector network analyzer"
+roles = ["vna"]
+identify = "usb-serial"
+usb = [{ vid = 0x0483, pid = 0x5740, product = "nanovna" }]
+
+[tool]
+name = "nanovna"
+args = ["-p", "{port}"]
+
+[actions]
+identify = "info"
+
+[ports.usb]
+kind = "usb"
+ground = "host"
+
+[ports.port1]
+kind = "rf"
+dir = "both"
+ground = "host"
+
+[ports.port2]
+kind = "rf"
+dir = "in"
+ground = "host"

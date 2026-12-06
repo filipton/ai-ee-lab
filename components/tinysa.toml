@@ -1,0 +1,21 @@
+# tinySA spectrum analyzer and signal generator, driven by tinysa. USB ID shared with the NanoVNA.
+name = "tinySA spectrum analyzer"
+roles = ["spectrum"]
+identify = "usb-serial"
+usb = [{ vid = 0x0483, pid = 0x5740, product = "tinysa" }]
+
+[tool]
+name = "tinysa"
+args = ["-p", "{port}"]
+
+[actions]
+identify = "info"
+
+[ports.usb]
+kind = "usb"
+ground = "host"
+
+[ports.rf]
+kind = "rf"
+dir = "both"
+ground = "host"

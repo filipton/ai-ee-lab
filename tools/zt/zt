@@ -1106,7 +1106,8 @@ def cmd_info(m, args):
         if "=" in kv:
             k, v = kv.split("=", 1)
             capd[k] = v.split(";") if ";" in v else v
-    d = {"port": m.port, "serial": m.serial_no, "firmware": m.firmware, "mode": m.mode,
+    d = {"model": capd.get("MODEL"), "serial": m.serial_no, "firmware": m.firmware, "port": m.port,
+         "mode": m.mode,
          "profile": m.profile, "capabilities": capd}
     if m.mode == "scope":
         d["trigger"] = m.query("TRIG:STAT?")

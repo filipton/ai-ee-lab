@@ -15,6 +15,7 @@ when you say "measure the 3.3 V rail" or "log the battery for an hour".
 | [`zt`](tools/zt/README.md) | ZOYI ZT-703S scopemeter (OpenOSC firmware) | Multimeter readings and logging, scope measurements, waveform capture/recording, settings, screenshots, FFT, generator, raw SCPI |
 | [`kq`](tools/kq/README.md) | KUAIQU / Nice-Power bench supply (Borui BR300-CKXS board) via UART | Read V/I/P and output status, set voltage and current limit, output on/off, panel lock, logging, frame sniffing |
 | [`nanovna`](tools/nanovna/README.md) | NanoVNA-H vector network analyzer | S11/S21 sweeps, SWR, impedance, Touchstone export, L/C match, resonance, cable, crystal, filter analyses, TDR, CW generator, logging, screenshots, all settings, touch-menu control, SD card, calibration |
+| [`lab`](tools/lab/README.md) | The whole bench (`benches/*.toml`, `components/*.toml`) | Which components exist and are connected, serials, ports, permanent wiring; runs a component's tool against the right device. Design: [docs/lab.md](docs/lab.md) |
 | [`tinysa`](tools/tinysa/README.md) | tinySA spectrum analyzer / signal generator | Spectrum scans, peaks, noise floor, harmonics/THD, zero span, logging, device MEASURE modes, RF generator with modulation and sweep, CAL output, markers, traces, screenshots, all settings, touch-menu control, level correction |
 
 `./install.sh --list` shows what is installed.
@@ -74,6 +75,9 @@ ai-ee-lab/
 ├── install.sh                 link tools into ~/.local/bin, check deps and PATH
 ├── AGENTS.md                  instructions for AI agents using or writing tools
 ├── docs/CONVENTIONS.md        the contract every tool follows
+├── docs/lab.md                design of lab: the bench as components, ports and wires
+├── components/                component types (ports, USB IDs, tool, update method)
+├── benches/                   bench files: components and permanent wires (LAB_BENCH picks one)
 ├── scripts/new-tool.sh        scaffold a tool from a template
 ├── skills/ai-ee-lab/          meta-skill template (tool table filled in by install.sh)
 ├── templates/
@@ -82,6 +86,7 @@ ai-ee-lab/
     ├── zt/                    ZOYI ZT-703S (OpenOSC)
     ├── kq/                    KUAIQU / Nice-Power bench supply
     │   └── bridge/            isolated USB-UART bridge firmware (XIAO RP2040) and schematic
+    ├── lab/                   the bench: status, detect, show, run
     ├── nanovna/               NanoVNA-H vector network analyzer
     └── tinysa/                tinySA spectrum analyzer / signal generator
 ```

@@ -586,7 +586,7 @@ def cmd_find(args):
 
 
 def cmd_info(dev, args):
-    emit(args, {"port": dev.port, "serial": dev.serial, **dev.info})
+    emit(args, {"serial": dev.serial, "firmware": dev.info["version"], "port": dev.port, **dev.info})
 
 
 def generator_mode(dev):

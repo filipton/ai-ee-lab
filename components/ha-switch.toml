@@ -1,0 +1,10 @@
+# A Home Assistant switch entity (e.g. a Zigbee smart plug), handled by lab's built-in driver.
+name = "Home Assistant switch (smart plug)"
+roles = ["mains-switch"]
+identify = "driver"
+driver = "homeassistant"
+settings = ["url", "token", "entity"]
+
+[ports.out]
+kind = "mains"
+dir = "out"

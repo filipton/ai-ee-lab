@@ -550,7 +550,8 @@ def cmd_find(args):
 
 
 def cmd_info(dev, args):
-    emit(args, {"port": dev.port, "firmware": dev.ident, "baud": BAUD})
+    # The protocol has no model or serial query: lab identifies the supply by its adapter.
+    emit(args, {"model": None, "serial": None, "firmware": dev.ident, "port": dev.port, "baud": BAUD})
 
 
 def cmd_read(dev, args):
@@ -756,7 +757,7 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
 
 ## First steps
   kq -j find           # [] = no USB-UART adapter plugged in -> ask the user
-  kq -j info           # {"port", "firmware": "U4.0", "baud": 9600}; error = wiring/power
+  kq -j info           # {"model": null, "serial": null, "firmware": "U4.0", "port", "baud"}; error = wiring/power
   kq -j read           # one reading with status
 
 ## JSON fields (read, log)

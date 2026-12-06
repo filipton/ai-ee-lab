@@ -1,0 +1,37 @@
+# ZOYI ZT-703S scopemeter running OpenOSC, driven by zt.
+name = "ZOYI ZT-703S scopemeter (OpenOSC)"
+roles = ["meter", "scope"]
+identify = "usb-serial"
+usb = [{ vid = 0x0483, pid = 0x572a, manufacturer = "OpenOSC" }]
+
+[tool]
+name = "zt"
+args = ["--serial", "{serial}"]
+
+[actions]
+identify = "info"
+read = "dmm"
+
+[ports.usb]
+kind = "usb"
+ground = "host"
+
+[ports.ch1]
+kind = "probe"
+ground = "probe"        # tied to the USB ground while USB is plugged in
+
+[ports.ch2]
+kind = "probe"
+ground = "probe"
+
+[ports.dmm]
+kind = "probe"
+ground = "probe"
+
+[ports.gen]
+kind = "signal"
+dir = "out"
+ground = "probe"
+
+[update]
+method = "openosc-usb"  # MMEM:UPL, SYST:REC:INST

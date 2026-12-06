@@ -1,0 +1,27 @@
+# Isolated USB-UART bridge for the KQ supply (tools/kq/bridge). The USB serial is the RP2040's
+# unique ID, so every bridge is told apart without setup.
+name = "KQ UART Bridge (XIAO RP2040, 2x PC817)"
+identify = "usb-serial"
+usb = [{ vid = 0xaee1, pid = 0x0001 }]
+
+[ports.usb]
+kind = "usb"
+ground = "host"
+
+[ports.uart]
+kind = "uart-ttl"
+dir = "both"
+ground = "target"       # optocoupled: not the host ground
+provides = "serial-port"
+
+[ports."relay.in"]
+kind = "mains"
+dir = "in"
+
+[ports."relay.nc"]
+kind = "mains"
+dir = "out"             # closed while the relay is released (D0 low)
+
+[update]
+method = "rp2040-uf2"   # 1200-baud reboot, then picotool load
+source = "tools/kq/bridge"

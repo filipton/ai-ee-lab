@@ -1,0 +1,29 @@
+# filip's bench. Component names are the keys; [[wire]] entries are permanent connections.
+# Values may be literal or ${VAR} from .env / the environment.
+
+[psu]
+type = "kuaiqu-psu"
+note = "BR300-CKXS, firmware U4.0"
+
+[bridge1]
+type = "kq-bridge"
+serial = "4150324E30363318"
+note = "inside the psu case; relay on D0 not fitted yet"
+
+[plug3]
+type = "ha-switch"
+url = "${HA_URL}"
+token = "${HA_TOKEN}"
+entity = "switch.plug3"
+
+[meter]
+type = "zt703s"
+serial = "0048001E3033511239313831"
+
+[[wire]]
+from = "plug3.out"
+to = "psu.mains"
+
+[[wire]]
+from = "bridge1.uart"
+to = "psu.ttl"

@@ -36,7 +36,7 @@ kq log -d 10m -i 1 -o out.csv    # log for 10 minutes
 | `commands` | Every command with examples; `-j` = machine-readable spec |
 | `skill` | The Claude Code `SKILL.md` (installed by `install.sh`) |
 | `find` | List USB-UART adapters (no connection needed) |
-| `info` | Firmware version, port, baud |
+| `info` | `model` and `serial` (always `null`: the protocol has no query for them), firmware, port, baud |
 | `read` | Measured voltage, current, power, CV/CC mode, inferred status |
 | `set` | `-V` voltage, `-I` current limit; wrapped in remote mode, back to local (`--keep-remote`) |
 | `output on\|off` | Switch the output (`on` needs `--yes`) |
