@@ -42,7 +42,7 @@ kq log -d 10m -i 1 -o out.csv    # log for 10 minutes
 | `output on\|off` | Switch the output (`on` needs `--yes`) |
 | `panel lock\|unlock` | Remote mode (knobs and buttons ignored) / local mode |
 | `lock-buttons` | Lock OUTPUT/OVP/OCP buttons until power cycle (`--yes`) |
-| `ovp <V>` / `ocp <A>` | Switch OVP/OCP on with a threshold (`--yes`); off and trip clearing only on the panel |
+| `ovp <V>` / `ocp <A>` | Switch OVP/OCP on with a threshold (`--yes`); off and trip clearing on the panel or by a mains power cycle |
 | `log` | Readings over time: `-d` duration, `-i` interval, `-o` CSV, `-n` count |
 | `sniff` | Listen only, print every frame the supply sends |
 | `raw` | Send raw frames, print all replies (non-read frames need `--yes`) |
@@ -64,9 +64,15 @@ stderr), `--timeout` (reply timeout, default 3 s).
 
 ## Mains power
 
-Mains on/off and power cycles (the only way over USB to clear an OVP/OCP trip) go through
-`lab power psu on|off|cycle --yes` (tools/lab): it follows the bench wiring from the supply's
-mains input to the Home Assistant plug or the bridge relay.
+Mains on/off and power cycles go through `lab power psu on|off|cycle --yes` (tools/lab): it
+follows the bench wiring from the supply's mains input to the Home Assistant plug or the bridge
+relay. No serial command clears a trip or switches OVP/OCP off, so a power cycle is the way to do
+both without the panel (lab-gui: the Clear button). Tested 2026-12-06: a cycle cleared an OVP
+trip (OVP 0.5 V set with `ovp`, output at 1 V) and an OCP trip (made with `M100000000`), and
+the 0.5 V OVP was off afterwards (the output came up at 4.3 V without tripping). After a cycle the
+output is off and the setpoints are the stored ones (4.3 V instead of the 1 V set over serial):
+serial `set` values are not kept, so set them again. The OCP trip made with `M100000000` read as
+status `off` (voltage decaying to 0), not `trip`; `output on` gave 0 V until the cycle.
 
 `kq relay` drives the relay module on the bridge's D0 pad (see `bridge/README.md`): it sends
 `<!r1...>` (energize), `<!r0...>` (release) or `<!r?...>` (read) to the bridge, which answers

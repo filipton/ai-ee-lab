@@ -525,7 +525,8 @@ def cmd_protect(dev, args):
     """ovp/ocp: switch the protection on with a threshold. No reply; there is no off command."""
     if not args.yes:
         raise ToolError(f"switching {args.cmd.upper()} on needs --yes (it can trip the output "
-                        "at once; only the panel switches it off or clears a trip)")
+                        "at once; only the panel or a mains power cycle (lab power NAME cycle "
+                        "--yes) switches it off or clears a trip)")
     func, unit = (F_OVP, "V") if args.cmd == "ovp" else (F_OCP, "A")
     dev.command(func, value_data(args.threshold, args.cmd + " threshold"))
     time.sleep(0.5)
@@ -669,8 +670,11 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
   "set 5 V, 0.5 A limit"             kq -j set -V 5 -I 0.5   (needs --yes if the output is on)
   "turn the output on/off"           kq -j output on --yes / kq -j output off
   "log the load for 10 min"          kq log -d 10m -i 1 -o f.csv -q
-  "did the protection trip?"         kq -j read -> status "trip"; ask the user to clear it,
-                                     or (if they ask for it) lab power psu cycle --yes
+  "did the protection trip?"         kq -j read -> status "trip"
+  "clear the trip" / "OVP/OCP off"   lab power psu cycle --yes (mains off and on through the
+                                     plug: the only way without the panel; tell the user first),
+                                     then kq -j set -V .. -I .. again (the cycle restores the
+                                     stored setpoints; the output stays off)
   "turn the supply off/on (mains)"   lab power psu off --yes / lab power psu on --yes (lab guide)
   "turn on OVP at 5 V"               kq -j ovp 5 --yes   (also: kq -j ocp 1.5 --yes)
   "keep users off the buttons"       kq -j panel lock (knobs+buttons) ... kq -j panel unlock
@@ -688,9 +692,14 @@ USB-UART adapter on its TTL header. Always add -j. Errors: {"error": "..."}, exi
   - set wraps the change in remote mode and returns to local; --keep-remote leaves it locked.
   - No serial command clears a trip, switches OVP/OCP off or reads their state (searched: every
     printable function character, each data digit 1-9 in each position, in the normal and the
-    tripped state). The user clears a trip on the panel: OUTPUT pressed while the output is
-    off (if the output is live, the first press switches it off, the second clears). Clearing
-    switches the protection that tripped off. One OVP trip reset the voltage setpoint to 0,
+    tripped state). A trip clears on the panel: OUTPUT pressed while the output is off (if
+    the output is live, the first press switches it off, the second clears). Clearing switches
+    the protection that tripped off. Without the panel, power-cycle the mains (lab power NAME
+    cycle --yes): it cleared an OVP and an OCP trip and switched off OVP set with 'ovp'. The
+    supply comes back with the output off and its stored setpoints (4.3 V instead of the 1 V
+    set over serial): serial 'set' values are not kept, so set them again before output on.
+  - An OCP trip made with M100000000 while the output was on read as status "off" (voltage
+    decaying to 0), not "trip"; 'output on' then gave 0 V until a power cycle. One OVP trip reset the voltage setpoint to 0,
     one made with ovp/R kept it: check before 'output on'.
   - status "trip" does not say whether OVP or OCP tripped: the serial readings are identical
     (<12...> held, <C4000000000>). Only the panel tells (---- OCP ---- / ---- OUP ----).
@@ -865,7 +874,7 @@ def build_parser():
     s = sp("lock-buttons", "lock the OUTPUT/OVP/OCP buttons until power cycle (knobs keep working)")
     s.add_argument("--yes", action="store_true", help="required")
     for name, unit, ex in (("ovp", "V", "5, 12.5"), ("ocp", "A", "1.5, 200mA")):
-        s = sp(name, f"switch {name.upper()} on with a threshold in {unit} (no off command: use the panel)")
+        s = sp(name, f"switch {name.upper()} on with a threshold in {unit} (off: the panel or lab power NAME cycle)")
         s.add_argument("threshold", type=si, help=f"trip threshold in {unit}, e.g. {ex}")
         s.add_argument("--yes", action="store_true", help="required")
     s = sp("log", "log readings over time (CSV and/or stdout, summary at the end)")
