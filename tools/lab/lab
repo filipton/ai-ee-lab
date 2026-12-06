@@ -452,7 +452,7 @@ def found_by(bench, n, d):
         return f"USB socket {c['location']}"
     if t.get("identify") == "driver":
         return str(c.get("entity", ""))
-    return "USB ID"
+    return "USB ID and product name" if any(u.get("product") for u in t.get("usb", [])) else "USB ID"
 
 
 def draw_svg(bench, states):
@@ -1166,7 +1166,7 @@ def bench_skill(bench, commands):
         found = (f"through {', '.join(bench.wired_to(f'{n}.{t['reached_by']}'))}"
                  + (f", reports serial {c['serial']}" if c.get("serial") else "") if how == "wiring"
                  else f"serial {c['serial']}" if c.get("serial") else f"USB socket {c['location']}" if c.get("location")
-                 else f"Home Assistant {c.get('entity')}" if how == "driver" else "USB ID")
+                 else f"Home Assistant {c.get('entity')}" if how == "driver" else found_by(bench, n, {}))
         rows.append(f"| `{n}` | {t.get('name', c['type'])} | {cmd} | {found} | {c.get('note', '')} |")
         names.append(f"{n} ({t.get('name', c['type']).split(' (')[0]})")
     wires = [f"- `{w['from']}` - `{w['to']}` ({bench.port(w['from'], 'wire').get('kind')})"
