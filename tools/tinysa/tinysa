@@ -1085,7 +1085,8 @@ def level_calibration(dev):
 
 
 # status field -> shell command that restores it. RBW, attenuation and IF are kept in the backup but
-# not restored: status shows their value, not whether they were on auto.
+# not restored: the firmware's rbw, attenuate and if queries print the value in use, not whether it is
+# on auto (sa_cmd.c), so a restore would pin an auto value.
 RESTORE_VALUES = {"ext_gain_db": "ext_gain {:g}", "deviceid": "deviceid {}", "vbat_offset_mv": "vbat_offset {:.0f}",
                   "ref_10mhz_hz": "actual_freq {:.0f}", "zero_level_dbm": "zero {}"}
 

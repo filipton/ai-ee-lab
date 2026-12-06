@@ -5,7 +5,7 @@ every shell setting, and the touch menu for the settings that have no shell comm
 
 | | |
 |---|---|
-| Device | NanoVNA-H (STM32F072, 101 points), Hugen firmware 1.2.50 (DiSlord based) |
+| Device | NanoVNA-H (STM32F072, 101 points), firmware 1.2.50 (DiSlord based, tested below); 1.2.52 built from NanoVNA-D master by `lab update` since 2026-12-06 |
 | Link | USB CDC `/dev/ttyACM*`, `0483:5740`; text shell with `ch> ` prompt, CR line end |
 | Language | Python 3, needs `pyserial` |
 | Status | tested on one NanoVNA-H with open ports; see *Tested* for what is not |
@@ -60,7 +60,7 @@ nanovna ui menu --shot m.png               # open the touch menu (then ui item N
 | `ui` | Touch screen: `state`, `menu`, `item N`, `tap X Y`, `type TEXT --pad P`, `close`, `touchcal` (`--yes`), `touchtest`; `--shot` saves a screenshot after the action |
 | `reset` | Reboot (waits for the device to come back), or `--dfu` for the flash bootloader (needs `--yes`) |
 | `backup [-o FILE]` | Sweep, bandwidth, power, delay, smoothing, hardware tuning and the five calibration arrays (`data 2`-`6` with `frequencies`) as JSON |
-| `restore FILE [--yes]` | Writes back the backup's settings that differ (hardware tuning included); the firmware has no command that writes calibration data, so a lost calibration is reported and needs `cal` again |
+| `restore FILE [--yes]` | Writes back the backup's settings that differ (hardware tuning included); the shell has no command that writes calibration data (NanoVNA-D `cal` takes `load|open|short|thru|isoln|done|on|off|reset`), so a lost calibration is reported; `cal` again, or write back a flash image (`lab backup NAME --image`, `lab restore NAME --image`) |
 | `raw` | Text shell commands (`help` lists them) |
 
 Global options: `-j/--json`, `-p/--port` (or env `NANOVNA_PORT`), `-v/--verbose`, `--timeout`.

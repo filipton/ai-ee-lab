@@ -156,7 +156,8 @@ asset = "OpenOSC-Firmware-{model}-v[0-9.]+\\.OSC"
 | `lab check` | Ground nets through wires, type ties and USB; reports isolation bypassed, ground loops through two USB cables, probes on mains, mismatched ports, literal secrets, serial-less adapters |
 | `lab run NAME ARGS...` | Runs the component's tool against that device: `lab run psu read` -> `kq -p /dev/ttyACM0 read` |
 | `lab power NAME on\|off\|cycle --yes` | Follows `NAME.mains` upstream to the nearest switch (relay, then plug) and uses it |
-| `lab update NAME [--channel stable\|prerelease] [--file F] [--force] [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has). Without `--yes` it compares the installed version with the newest release |
+| `lab update NAME [--source S] [--channel stable\|prerelease] [--file F] [--fetch] [--force] [--yes]` | Updates NAME and what it is reached through (the supply has no update; its bridge has). Without `--yes` it compares the installed version with the newest release |
+| `lab backup [NAME] [--image]` / `lab restore NAME [--image] [--yes]` | Settings and calibration through the tool, or the whole flash of an STM32 DFU device |
 | `lab wire add A B` / `rm` / `list` / `clear` | Temporary wires for this session |
 | `lab install` | Builds tools that need it, links them, adds a command per component (below), writes a bench skill (components, wiring, what is connected, which commands to use) |
 
@@ -266,21 +267,34 @@ A type's `[update]` names the method:
 |---|---|
 | `rp2040-uf2` | builds `dir` with the `build` steps, opens the port at 1200 baud (BOOTSEL), `picotool load -x uf2`, waits for the device, runs `verify` |
 | `tool` | runs the tool's `command` with the firmware file (`zt update FILE --yes`) |
-| `stm32-dfu` | runs the tool's `enter` command (`reset --dfu --yes`), `dfu-util -s <address>:leave -D file.bin`, waits for the device and checks its version |
+| `stm32-dfu` | runs the tool's `enter` command (`reset --dfu --yes`), reads the whole flash into a `.flash.bin` image, `dfu-util -s <flash start>:leave -D file.bin`, waits for the device and checks its version. The flash start and size come from the bootloader (`dfu-util -l`) |
 
-The file comes from `--file`, or from `[update.source]`: `repo` and an `asset` regex (`{model}` is
-the model the device reports) on GitHub's releases API, or on a mirror with the same API
-(Gitea/Forgejo: `api = "https://host/api/v1"`, or the component's `mirror` setting in the bench
-file); `url = "..."` for a fixed file. The channel is `stable` (no prereleases) or `prerelease`,
-from `--channel` or the component's `channel` setting. Downloads are kept in
-`~/.cache/ai-ee-lab/firmware`. Without `--yes` nothing is downloaded or flashed; with it, a release
-that is not newer than the installed firmware is skipped unless `--force`.
+The file comes from `--file`, or from the type's sources: one `[update.source]` table or several
+`[[update.source]]`, each with a `name` and one of:
+
+| Key | Source |
+|---|---|
+| `repo` | GitHub's releases API, or a mirror with the same API (Gitea/Forgejo: `api = "https://host/api/v1"`, or the component's `mirror` setting); `asset` is a regex for the file (`{model}` is the model the device reports) |
+| `url` | a fixed file |
+| `index` | a web folder listing files (tinySA: `http://athome.kaashoek.com/tinySA/DFU/`); `asset` with a `(?P<version>...)` group; `prerelease_index` is read too on the prerelease channel |
+| `git` | builds from source: `build` steps and the `artifact` they make; the newest version tag on the stable channel, the head of `ref` on the prerelease channel. The version is `git describe --tags`, or `version = {file, pattern}` read from the source (NanoVNA-D sets it in main.c). `patches` (paths relative to `components/`, or URLs) and the component's `patches` setting (relative to the bench file) are applied with `git apply` before the build |
+
+Without `--source` (or the component's `source` setting) the sources are tried in order and the
+first that answers is used; a `git` source only when the type has no other. Versions compare as
+dotted numbers plus the commits after a tag (`1.4-345-gf38c7d7` is newer than `1.4`). The channel is
+`stable` or `prerelease`, from `--channel` or the component's `channel` setting. Downloads and
+builds are kept in `~/.cache/ai-ee-lab/firmware`, checkouts in `~/.cache/ai-ee-lab/src`. Without
+`--yes` nothing is flashed (`--fetch` downloads or builds the file); with it, firmware that is not
+newer than the installed one is skipped unless `--force`.
 
 Before flashing, lab runs the component's `backup` action (settings, menu setups, calibration
 data as JSON in `~/.local/share/ai-ee-lab/backups/<bench>/<name>/`), and afterwards the tool's
 restore dry run against that backup, so the reply says whether the update changed anything.
 `lab restore NAME --yes` writes the differing values back; `lab backup` and `lab restore` also work
-on their own. What a device cannot take back (NanoVNA calibration arrays) is saved and named.
+on their own. What a tool cannot write back (NanoVNA calibration arrays: its shell has no command
+for it) is in the flash image of an `stm32-dfu` device: `lab backup NAME --image` reads one,
+`lab restore NAME --image --yes` writes it back (firmware, settings and calibration as they were),
+after reading the current flash into another image.
 
 ## Per-component commands
 
@@ -323,8 +337,9 @@ a probe.
 | `benches/<name>.toml` | yes | a bench; `benches/filip.toml` is this one |
 | `.env` | no (ignored) | secrets and per-machine values, and `LAB_BENCH=filip` to pick the bench |
 | `~/.local/state/ai-ee-lab/wires.json` | no | temporary wires |
-| `~/.local/share/ai-ee-lab/backups/` | no | component backups (`lab backup`, and before each update) |
-| `~/.cache/ai-ee-lab/firmware/` | no | downloaded firmware |
+| `~/.local/share/ai-ee-lab/backups/` | no | component backups and flash images (`lab backup`, and before each update) |
+| `~/.cache/ai-ee-lab/firmware/` | no | downloaded and built firmware |
+| `~/.cache/ai-ee-lab/src/` | no | git checkouts of firmware built from source |
 
 TOML is read with Python's `tomllib` (standard library, 3.11+); no YAML dependency.
 

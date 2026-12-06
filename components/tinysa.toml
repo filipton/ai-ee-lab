@@ -22,8 +22,21 @@ kind = "rf"
 dir = "both"
 ground = "host"
 
-# The GitHub releases of erikkaashoek/tinySA carry no files after v1.1: give the .bin with --file.
 [update]
 method = "stm32-dfu"
 enter = "reset --dfu --yes"   # the firmware's 'reset dfu' shell command
-address = "0x08000000"
+
+# The GitHub releases of erikkaashoek/tinySA carry no files after v1.1; the firmware is published
+# in a web folder (beta/ holds test builds) and can be built from the repo.
+[[update.source]]
+name = "web"
+index = "http://athome.kaashoek.com/tinySA/DFU/"
+prerelease_index = "http://athome.kaashoek.com/tinySA/DFU/beta/"
+asset = 'tinySA_v(?P<version>[0-9.]+-\d+-g[0-9a-f]+)\.bin'
+
+[[update.source]]
+name = "source"
+git = "https://github.com/erikkaashoek/tinySA"
+ref = "main"
+build = ["make -j$(nproc)"]
+artifact = "build/tinySA.bin"

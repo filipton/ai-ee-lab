@@ -1128,8 +1128,9 @@ def cmd_restore(dev, args):
     change = {k: (now.get(k), v) for k, v in b["status"].items() if k in RESTORE_FIELDS and now.get(k) != v}
     cal_note = None
     if b["calibration"]["terms"] and not now["cal_terms"]:
-        cal_note = ("the backup had a calibration and the device has none now: the firmware has no command "
-                    "that writes calibration data, so calibrate again (nanovna cal)")
+        cal_note = ("the backup had a calibration and the device has none now: the shell has no command that "
+                    "writes calibration data (cal: load|open|short|thru|isoln|done|on|off|reset), so calibrate "
+                    "again (nanovna cal), or write back a flash image taken before (lab restore NAME --image)")
     if not args.yes:
         emit(args, {"file": args.file, "to_change": {k: {"now": a, "backup": v} for k, (a, v) in change.items()},
                     "calibration": cal_note, "restored": False},
@@ -1921,7 +1922,8 @@ measure lc 14.2M -> matches[] {source_shunt, series, load_shunt: {type L|C, valu
 
 ## Backup
   nanovna backup -o f.json saves the settings and the calibration arrays; nanovna restore f.json
-  lists what differs, --yes writes it. Calibration data cannot be written back: recalibrate.
+  lists what differs, --yes writes it. The shell cannot write calibration data: recalibrate, or
+  write back a whole-flash image over DFU (lab backup NAME --image, lab restore NAME --image).
 
 ## Safety (do not skip)
   - Never connect the ports to a powered circuit, a transmitter or DC without a DC block and

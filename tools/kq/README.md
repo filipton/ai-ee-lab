@@ -190,7 +190,10 @@ Quirks:
 
 `relay`: read (text and JSON) and the `--yes` refusal on 2026-12-06; `<!r1...>`/`<!r0...>` with
 the D0 pad read back (tested as `power --via relay` before `relay` replaced it), on the bridge
-with no relay module fitted. Not tested yet: switching mains with a relay.
+with no relay module fitted; `relay 1 --yes` / `relay 0 --yes` through `bridge1` on 2026-12-06 (the
+supply kept answering: no module). Not tested yet: switching mains with a relay. A port held open
+by another program: `kq: <port> is in use by another program` with `--port`, and "close the other
+program" when every scanned port is in use (2026-12-06).
 
 On the unit above with a CH340 adapter, no load except a multimeter and a 0.1 A short.
 

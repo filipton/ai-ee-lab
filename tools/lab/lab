@@ -24,6 +24,7 @@ Run 'lab <command> -h' for the options and examples of each command.
 """
 import argparse
 import glob
+import hashlib
 import html
 import json
 import os
@@ -35,6 +36,7 @@ import sys
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -52,6 +54,7 @@ STATE_FILE = os.path.join(STATE_DIR, "devices.json")
 WIRES_FILE = os.path.join(STATE_DIR, "wires.json")   # temporary wires, per bench file
 BACKUP_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "ai-ee-lab", "backups")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "ai-ee-lab", "firmware")
+SRC_DIR = os.path.join(os.path.dirname(CACHE_DIR), "src")   # git checkouts of firmware built from source
 GITHUB_API = "https://api.github.com"
 UPDATE_TIMEOUT = 600   # s: longest a tool's firmware update may take (the ZT-703S: upload and install)
 BY_ID = "/dev/serial/by-id"
@@ -348,7 +351,7 @@ def resolve(bench, name, devices, probe=True):
     if how == "wiring":
         via = reached_through(bench, name)
         up = resolve(bench, via, devices, probe=False)
-        d.update(via=via, port=up.get("port"), serial=None)
+        d.update(via=via, port=up.get("port"), serial=c.get("serial"))   # the bench file's, checked below
         if up["state"] != "connected":
             return {**d, "state": up["state"], "detail": f"through {via}: {up.get('detail', up['state'])}"}
     else:
@@ -367,7 +370,8 @@ def resolve(bench, name, devices, probe=True):
         else:
             d.update(model=info.get("model"), firmware=info.get("firmware"))
             if info.get("serial") and d.get("serial") and info["serial"] != d["serial"]:
-                d.update(state="mismatch", detail=f"device reports serial {info['serial']}")
+                d.update(state="mismatch", detail=f"device reports serial {info['serial']}, expected {d['serial']}"
+                         + (f": is another device on {d['via']}?" if d.get("via") else ""))
     return d
 
 
@@ -440,12 +444,12 @@ TEXT_CHARS = 40   # characters of 10 px monospace that fit in a box
 
 def found_by(bench, n, d):
     c, t = bench.components[n], bench.type(n)
+    if t.get("identify") == "wiring":
+        return f"via {d.get('via') or t['reached_by']}" + (f", serial {c['serial']}" if c.get("serial") else "")
     if c.get("serial"):
         return f"serial {c['serial']}"
     if c.get("location"):
         return f"USB socket {c['location']}"
-    if t.get("identify") == "wiring":
-        return f"via {d.get('via') or t['reached_by']}"
     if t.get("identify") == "driver":
         return str(c.get("entity", ""))
     return "USB ID"
@@ -577,12 +581,14 @@ def draw_svg(bench, states):
 
 # ---------------------------------------------------------------- firmware updates
 
+VERSION = re.compile(r"(\d+(?:\.\d+)+)(?:-(\d+)-g[0-9a-f]+)?")
+
+
 def version_key(v):
-    """'v0.23.18' -> (0, 23, 18); None when it is not dotted numbers."""
-    try:
-        return tuple(int(x) for x in (v or "").lstrip("vV").split("."))
-    except ValueError:
-        return None
+    """'v0.23.18' -> ((0, 23, 18), 0); a git describe 'tinySA_v1.4-345-gf38c7d7' -> ((1, 4), 345),
+    commits after the tag; None without a dotted version."""
+    m = VERSION.search(v or "")
+    return (tuple(int(x) for x in m.group(1).split(".")), int(m.group(2) or 0)) if m else None
 
 
 def fetch(url, accept=None):
@@ -595,20 +601,33 @@ def fetch(url, accept=None):
         raise ToolError(f"{url}: not reachable ({getattr(e, 'reason', e)})") from e
 
 
-def find_release(bench, name, model, channel):
-    """The newest release of the type's [update.source] with an asset for this model:
-    {version, tag, prerelease, asset, url, size}. GitHub's releases API, or a mirror with the same
-    API (the component's 'mirror' setting or the source's 'api')."""
-    src = bench.type(name)["update"].get("source")
-    if not src:
-        raise ToolError(f"{name}: its type names no update source; use --file")
-    if "url" in src:   # a fixed file on a mirror; its version is known once the tool reads it
-        return {"version": None, "tag": None, "prerelease": False, "asset": os.path.basename(src["url"]),
-                "url": src["url"], "size": None}
+def run_steps(name, steps, cwd, timeout=UPDATE_TIMEOUT):
+    """Runs shell build steps in cwd; raises ToolError with the last output line of a failing one."""
+    for step in steps:
+        r = subprocess.run(step, shell=True, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode:
+            raise ToolError(f"{name}: '{step}' in {cwd} exited {r.returncode}: "
+                            + ((r.stderr or r.stdout).strip().splitlines() or [""])[-1])
+
+
+def git(args, cwd):
+    r = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True, timeout=UPDATE_TIMEOUT)
+    if r.returncode:
+        raise ToolError(f"git {' '.join(args)}: " + ((r.stderr or r.stdout).strip().splitlines() or [""])[-1])
+    return r.stdout.strip()
+
+
+def asset_pattern(src, model):
+    return re.compile(src["asset"].replace("{model}", re.escape(model or "")))
+
+
+def release_api(bench, name, src, model, channel):
+    """GitHub's releases API, or a mirror with the same API (the component's 'mirror' setting or
+    the source's 'api'): the newest release on the channel with an asset for this model."""
     api = (bench.setting(name, "mirror") or src.get("api") or GITHUB_API).rstrip("/")
     with fetch(f"{api}/repos/{src['repo']}/releases?per_page=50", "application/vnd.github+json") as r:
         releases = json.load(r)
-    asset = re.compile(src["asset"].replace("{model}", re.escape(model or "")))
+    asset = asset_pattern(src, model)
     for rel in releases:
         if rel.get("draft") or (rel.get("prerelease") and channel != "prerelease"):
             continue
@@ -616,19 +635,154 @@ def find_release(bench, name, model, channel):
         if a:
             return {"version": rel["tag_name"].lstrip("vV"), "tag": rel["tag_name"], "prerelease": rel["prerelease"],
                     "asset": a["name"], "url": a["browser_download_url"], "size": a.get("size")}
-    raise ToolError(f"{name}: no {channel} release of {src['repo']} at {api} has an asset matching {asset.pattern}")
+    raise ToolError(f"no {channel} release of {src['repo']} at {api} has an asset matching {asset.pattern}")
+
+
+def release_url(bench, name, src, model, channel):
+    """A fixed file; its version is known once the tool reads it."""
+    return {"version": None, "tag": None, "prerelease": False, "asset": os.path.basename(src["url"]),
+            "url": src["url"], "size": None}
+
+
+def release_index(bench, name, src, model, channel):
+    """A web folder listing firmware files (index; on the prerelease channel also prerelease_index):
+    the newest link matching asset, its version from the regex group 'version' or the file name."""
+    asset, found = asset_pattern(src, model), []
+    pages = [(src["index"], False)] + ([(src["prerelease_index"], True)]
+                                       if channel == "prerelease" and src.get("prerelease_index") else [])
+    for page, pre in pages:
+        with fetch(page) as r:
+            text = r.read().decode(errors="replace")
+        for href in re.findall(r'href="([^"?#]+)"', text):
+            href = html.unescape(href)
+            file = urllib.parse.unquote(href.rstrip("/").rsplit("/", 1)[-1])
+            if (m := asset.fullmatch(file)) and version_key(m.groupdict().get("version") or file):
+                found.append({"version": m.groupdict().get("version") or file, "tag": None, "prerelease": pre,
+                              "asset": file, "url": urllib.parse.urljoin(page, href), "size": None})
+    if not found:
+        raise ToolError(f"no link matching {asset.pattern} on {', '.join(p for p, _ in pages)}")
+    return max(found, key=lambda f: version_key(f["version"]))
+
+
+def read_patches(bench, name, src):
+    """The patches for a build: the source's 'patches' (paths relative to components/) and then the
+    component's 'patches' setting (relative to the bench file); each a path or an http(s) URL.
+    Returns [(where, text)]."""
+    out = []
+    for entries, base in ((src.get("patches", []), TYPES_DIR),
+                          (bench.setting(name, "patches") or [], os.path.dirname(bench.path))):
+        for p in entries:
+            p = expand(p, bench.env, f"[{name}] patches")
+            if re.match(r"https?://", p):
+                with fetch(p) as r:
+                    out.append((p, r.read().decode()))
+            else:
+                path = os.path.join(base, os.path.expanduser(p))
+                try:
+                    out.append((path, open(path).read()))
+                except OSError as e:
+                    raise ToolError(f"patch {path}: {e.strerror}") from e
+    return out
+
+
+def release_git(bench, name, src, model, channel):
+    """Firmware built from a git repo: the newest version tag on the stable channel, the head of ref
+    (default: the default branch) on the prerelease channel. The version is git describe --tags, or
+    what the source's version = {file, pattern} finds in that file. Clones without file contents
+    (--filter=blob:none) until a build checks it out; patches are applied before the build."""
+    repo = os.path.basename(src["git"].rstrip("/")).removesuffix(".git")
+    path = os.path.join(SRC_DIR, repo)
+    if os.path.isdir(os.path.join(path, ".git")):
+        git(["fetch", "--tags", "--force", "--prune", "origin"], path)
+    else:
+        os.makedirs(SRC_DIR, exist_ok=True)
+        git(["clone", "--filter=blob:none", "--no-checkout", src["git"], path], SRC_DIR)
+    if channel == "prerelease":
+        target = "origin/" + src.get("ref", "HEAD")
+    else:
+        target = max((t for t in git(["tag"], path).split() if version_key(t)), key=version_key, default=None)
+        if not target:
+            raise ToolError(f"{src['git']} has no version tags; use --channel prerelease to build {src.get('ref', 'HEAD')}")
+    if "version" in src:
+        m = re.search(src["version"]["pattern"], git(["show", f"{target}:{src['version']['file']}"], path))
+        if not m:
+            raise ToolError(f"{src['version']['file']} at {target} does not match {src['version']['pattern']}")
+        version = m.group(1)
+    else:
+        version = git(["describe", "--tags", target], path)
+    commit = git(["rev-parse", "--short", target + "^{commit}"], path)
+    patches = read_patches(bench, name, src)
+    # the commit and the patches name the cached build, so a changed patch builds again
+    tag = commit + ("-" + hashlib.sha256("".join(t for _, t in patches).encode()).hexdigest()[:8] if patches else "")
+    ext = os.path.splitext(src["artifact"])[1]
+    return {"version": version, "tag": target, "prerelease": channel == "prerelease",
+            "asset": f"{repo}-{version}-{tag}{ext}", "url": src["git"], "size": None, "commit": commit,
+            "patches": [w for w, _ in patches], "patch_text": [t for _, t in patches],
+            "checkout": path, "build": src.get("build", []), "artifact": src["artifact"]}
+
+
+SOURCES = {"repo": release_api, "url": release_url, "index": release_index, "git": release_git}
+
+
+def update_sources(bench, name):
+    """The type's [update.source] entries: one table or a list of them ([[update.source]])."""
+    src = bench.type(name)["update"].get("source", [])
+    srcs = [src] if isinstance(src, dict) else src
+    for i, x in enumerate(srcs):
+        x.setdefault("name", next((k for k in SOURCES if k in x), None) or f"source{i + 1}")
+    return srcs
+
+
+def find_release(bench, name, model, channel, choice=None):
+    """The newest firmware for this model from the type's sources: {version, tag, prerelease, asset,
+    url, size, source}. choice names one source; without it the sources are tried in order, git
+    sources (a build) only when the type has nothing else, and the first that answers is used."""
+    srcs = update_sources(bench, name)
+    if not srcs:
+        raise ToolError(f"{name}: its type names no update source; use --file")
+    if choice:
+        picked = [x for x in srcs if x["name"] == choice]
+        if not picked:
+            raise ToolError(f"{name}: no update source {choice!r}; its sources: {', '.join(x['name'] for x in srcs)}")
+    else:
+        picked = [x for x in srcs if "git" not in x] or srcs
+    errors = []
+    for x in picked:
+        kind = next((k for k in SOURCES if k in x), None)
+        if not kind:
+            raise ToolError(f"{name}: update source {x['name']!r} has none of {', '.join(SOURCES)}")
+        try:
+            return {**SOURCES[kind](bench, name, x, model, channel), "source": x["name"]}
+        except ToolError as e:
+            errors.append(f"{x['name']}: {e}")
+    raise ToolError(f"{name}: " + "; ".join(errors))
 
 
 def download(rel):
-    """The release asset in the cache (downloaded once): its path."""
+    """The firmware file in the cache, downloaded or built once: its path."""
     path = os.path.join(CACHE_DIR, rel["asset"])
     if os.path.exists(path) and (rel["size"] is None or os.path.getsize(path) == rel["size"]):
         return path
     os.makedirs(CACHE_DIR, exist_ok=True)
-    with fetch(rel["url"]) as r, open(path + ".part", "wb") as f:
-        shutil.copyfileobj(r, f)
-    if rel["size"] is not None and os.path.getsize(path + ".part") != rel["size"]:
-        raise ToolError(f"{rel['url']}: got {os.path.getsize(path + '.part')} bytes, the release lists {rel['size']}")
+    if "checkout" in rel:
+        src = rel["checkout"]
+        git(["checkout", "--force", "--detach", rel["tag"]], src)
+        git(["clean", "-fdxq"], src)
+        git(["submodule", "update", "--init", "--recursive", "--filter=blob:none"], src)
+        for where, text in zip(rel["patches"], rel["patch_text"]):
+            r = subprocess.run(["git", "apply", "-"], cwd=src, input=text, capture_output=True, text=True)
+            if r.returncode:
+                raise ToolError(f"patch {where} does not apply to {rel['tag']}: "
+                                + ((r.stderr or r.stdout).strip().splitlines() or [""])[0])
+        run_steps(rel["asset"], rel["build"], src)
+        if not os.path.exists(os.path.join(src, rel["artifact"])):
+            raise ToolError(f"the build in {src} made no {rel['artifact']}")
+        shutil.copyfile(os.path.join(src, rel["artifact"]), path + ".part")
+    else:
+        with fetch(rel["url"]) as r, open(path + ".part", "wb") as f:
+            shutil.copyfileobj(r, f)
+        if rel["size"] is not None and os.path.getsize(path + ".part") != rel["size"]:
+            raise ToolError(f"{rel['url']}: got {os.path.getsize(path + '.part')} bytes, the release lists {rel['size']}")
     os.replace(path + ".part", path)
     return path
 
@@ -640,11 +794,14 @@ def firmware_file(bench, name, d, args, out):
         out["file"] = os.path.abspath(args.file)
         return out["file"]
     channel = args.channel or bench.setting(name, "channel") or "stable"
-    rel = find_release(bench, name, d.get("model"), channel)
-    out.update(channel=channel, available=rel["version"], tag=rel["tag"], prerelease=rel["prerelease"],
-               asset=rel["asset"], url=rel["url"])
+    rel = find_release(bench, name, d.get("model"), channel, args.source or bench.setting(name, "source"))
+    out.update(source=rel["source"], channel=channel, available=rel["version"], tag=rel["tag"],
+               prerelease=rel["prerelease"], asset=rel["asset"], url=rel["url"],
+               **{k: rel[k] for k in ("commit", "patches") if k in rel})
     a, i = version_key(rel["version"]), version_key(d.get("firmware"))
     out["newer"] = a > i if a and i else None
+    if args.fetch:
+        out["fetched"] = download(rel)
     if not args.yes:
         return None
     if out["newer"] is False and not args.force:
@@ -673,9 +830,10 @@ def backup(bench, name, d, label=None):
     return {**r, "file": path}
 
 
-def backups(bench, name):
+def backups(bench, name, suffix=".json"):
+    """The component's backups, oldest first: settings (.json) or flash images (.flash.bin)."""
     folder = backup_dir(bench, name)
-    return sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".json")) if os.path.isdir(folder) else []
+    return sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(suffix)) if os.path.isdir(folder) else []
 
 
 def backup_before_flash(bench, name, d, args, out):
@@ -744,11 +902,7 @@ def update_rp2040(bench, name, args):
         raise ToolError(f"{name} is {d['state']}: {d.get('detail', '')}")
     if not args.yes:
         return out
-    for step in up.get("build", []):
-        r = subprocess.run(step, shell=True, cwd=src, capture_output=True, text=True)
-        if r.returncode:
-            raise ToolError(f"{name}: '{step}' in {src} exited {r.returncode}: "
-                            + ((r.stderr or r.stdout).strip().splitlines() or [""])[-1])
+    run_steps(name, up.get("build", []), src)
     import serial
     serial.Serial(d["port"], 1200).close()   # the RP2040 USB stack reboots into BOOTSEL on 1200 baud
     end = time.time() + 10
@@ -781,25 +935,41 @@ def dfu_devices():
     return sorted({m.group(1) for m in re.finditer(r"path=\"([^\"]+)\"", r.stdout)})
 
 
-def update_dfu(bench, name, args):
-    """[update] method = "stm32-dfu": the tool reboots the device into the STM32 DFU bootloader
-    ([update] enter), dfu-util writes the raw .bin at [update] address and starts it, then the
-    device must come back with the new version."""
-    up = bench.type(name)["update"]
+def dfu_util(path, args, what):
+    r = subprocess.run(["dfu-util", "-d", DFU_ID, "-p", path, "-a", "0"] + args, capture_output=True, text=True,
+                       timeout=UPDATE_TIMEOUT)
+    if r.returncode:
+        raise ToolError(f"dfu-util {what} exited {r.returncode}: {((r.stderr or r.stdout).strip().splitlines() or [''])[-1]}")
+    return r.stdout
+
+
+def flash_layout(path):
+    """(address, size) of the internal flash from the bootloader's alt setting name, such as
+    '@Internal Flash  /0x08000000/064*0002Kg' (64 pages of 2 KiB)."""
+    out = subprocess.run(["dfu-util", "-l", "-d", DFU_ID, "-p", path], capture_output=True, text=True).stdout
+    m = re.search(r'alt=0, name="@[^/"]*/0x([0-9A-Fa-f]+)/([^"]+)"', out)
+    if not m:
+        raise ToolError(f"dfu-util -l shows no flash layout for {DFU_ID} at {path}")
+    size = sum(int(n) * int(k) * {" ": 1, "K": 1024, "M": 1 << 20}[u]
+               for n, k, u in re.findall(r"(\d+)\*(\d+)([ KM])", m.group(2)))
+    return int(m.group(1), 16), size
+
+
+def dfu_type(bench, name):
+    up = bench.type(name).get("update", {})
+    if up.get("method") != "stm32-dfu":
+        raise ToolError(f"{name} ({bench.components[name]['type']}) is not flashed over STM32 DFU: no flash image")
     if not shutil.which("dfu-util"):
-        raise ToolError("stm32-dfu updates need dfu-util (pacman -S dfu-util)")
-    d = resolve(bench, name, usb_devices())
-    if d["state"] != "connected":
-        raise ToolError(f"{name} is {d['state']}: {d.get('detail', '')}")
-    out = {"component": name, "method": "stm32-dfu", "installed": d.get("firmware")}
-    path = firmware_file(bench, name, d, args, out)
-    if path and not path.lower().endswith(".bin"):
-        raise ToolError(f"{path}: dfu-util writes a raw .bin at {up['address']}; give the .bin of the release")
-    if not path or not args.yes:
-        return out
-    backup_before_flash(bench, name, d, args, out)
+        raise ToolError("STM32 DFU needs dfu-util (pacman -S dfu-util)")
+    return up
+
+
+def enter_dfu(bench, name, d):
+    """Reboots the component into the STM32 DFU bootloader with its tool ([update] enter); returns
+    the bootloader's USB path. Refuses while another device is in DFU mode."""
+    up = dfu_type(bench, name)
     if dfu_devices():
-        raise ToolError(f"a device is already in DFU mode ({DFU_ID}): power-cycle it first, so the right one is flashed")
+        raise ToolError(f"a device is already in DFU mode ({DFU_ID}): power-cycle it first, so the right one is used")
     r = run_tool(bench, name, d, ["-j"] + shlex.split(up["enter"]))
     if "error" in r:
         raise ToolError(f"{name}: entering DFU: {r['error']}")
@@ -808,16 +978,66 @@ def update_dfu(bench, name, args):
         if time.time() >= end:
             raise ToolError(f"{name}: {len(found)} DFU devices 10 s after '{up['enter']}' (expected 1)")
         time.sleep(0.3)
-    r = subprocess.run(["dfu-util", "-d", DFU_ID, "-p", found[0], "-a", "0", "-s", f"{up['address']}:leave",
-                        "-D", path], capture_output=True, text=True)
-    if r.returncode:
-        raise ToolError(f"dfu-util exited {r.returncode}: {(r.stderr or r.stdout).strip().splitlines()[-1]} "
-                        f"({name} stays in DFU mode: run the update again, or power-cycle it for the old firmware)")
+    return found[0]
+
+
+def read_flash(bench, name, path, label):
+    """Reads the whole flash (firmware, settings, calibration) into the component's backup folder;
+    returns the file."""
+    address, size = flash_layout(path)
+    os.makedirs(backup_dir(bench, name), exist_ok=True)
+    file = os.path.join(backup_dir(bench, name), time.strftime("%Y%m%d-%H%M%S") + f"-{label}.flash.bin")
+    dfu_util(path, ["-s", f"{address:#010x}:{size}", "-U", file + ".part"], "upload")
+    if os.path.getsize(file + ".part") != size:
+        raise ToolError(f"read {os.path.getsize(file + '.part')} bytes of flash, expected {size}")
+    os.replace(file + ".part", file)
+    return file
+
+
+def leave_dfu(bench, name, path, file=None):
+    """Writes file at the flash start (or only leaves), starts the firmware and waits for the
+    component to answer; returns its resolve result."""
+    address = flash_layout(path)[0]
+    if file:
+        try:
+            dfu_util(path, ["-s", f"{address:#010x}:leave", "-D", file], "download")
+        except ToolError as e:
+            raise ToolError(f"{e} ({name} stays in DFU mode: run it again, or power-cycle it)") from e
+    else:   # dfu-util leaves only after a transfer: read 4 bytes into a file it may create
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        scrap = os.path.join(CACHE_DIR, f"leave-{os.getpid()}.bin")
+        try:
+            dfu_util(path, ["-s", f"{address:#010x}:4:leave", "-U", scrap], "leave")
+        finally:
+            if os.path.exists(scrap):
+                os.remove(scrap)
     end = time.time() + 30
     while (back := resolve(bench, name, usb_devices()))["state"] != "connected":
         if time.time() >= end:
             raise ToolError(f"{name} did not come back within 30 s after dfu-util")
         time.sleep(0.5)
+    return back
+
+
+def update_dfu(bench, name, args):
+    """[update] method = "stm32-dfu": the tool reboots the device into the STM32 DFU bootloader
+    ([update] enter), dfu-util reads the whole flash into the backup folder, writes the raw .bin
+    at the flash start and starts it, then the device must come back with the new version."""
+    dfu_type(bench, name)
+    d = resolve(bench, name, usb_devices())
+    if d["state"] != "connected":
+        raise ToolError(f"{name} is {d['state']}: {d.get('detail', '')}")
+    out = {"component": name, "method": "stm32-dfu", "installed": d.get("firmware")}
+    path = firmware_file(bench, name, d, args, out)
+    if path and not path.lower().endswith(".bin"):
+        raise ToolError(f"{path}: dfu-util writes a raw .bin at the flash start; give the .bin of the release")
+    if not path or not args.yes:
+        return out
+    backup_before_flash(bench, name, d, args, out)
+    dpath = enter_dfu(bench, name, d)
+    if not args.no_backup:
+        out["image"] = read_flash(bench, name, dpath, "before-update")
+    back = leave_dfu(bench, name, dpath, path)
     out.update(updated=True, installed=back.get("firmware"))
     if out.get("available") and version_key(back.get("firmware")) != version_key(out["available"]):
         raise ToolError(f"{name} came back with firmware {back.get('firmware')}, not {out['available']}")
@@ -943,8 +1163,9 @@ def bench_skill(bench, commands):
         cmd = (f"`{n}` (runs `{tool}`)" if n in commands else f"`{tool}` or `lab run {n}`" if n == tool
                else f"`lab run {n}` (`{tool}`)") if tool else "-"
         how = t.get("identify")
-        found = (f"serial {c['serial']}" if c.get("serial") else f"USB socket {c['location']}" if c.get("location")
-                 else f"through {', '.join(bench.wired_to(f'{n}.{t['reached_by']}'))}" if how == "wiring"
+        found = (f"through {', '.join(bench.wired_to(f'{n}.{t['reached_by']}'))}"
+                 + (f", reports serial {c['serial']}" if c.get("serial") else "") if how == "wiring"
+                 else f"serial {c['serial']}" if c.get("serial") else f"USB socket {c['location']}" if c.get("location")
                  else f"Home Assistant {c.get('entity')}" if how == "driver" else "USB ID")
         rows.append(f"| `{n}` | {t.get('name', c['type'])} | {cmd} | {found} | {c.get('note', '')} |")
         names.append(f"{n} ({t.get('name', c['type']).split(' (')[0]})")
@@ -1437,9 +1658,11 @@ def cmd_update(bench, args):
         if u["method"] in ("tool", "stm32-dfu"):
             line = f"{u['component']}: installed {u['installed']}"
             if "available" in u:
-                line += f", newest release {u['available']}" + (" (a prerelease)" if u["prerelease"] else "") \
+                line += f", newest from {u['source']} {u['available']}" + (" (a prerelease)" if u["prerelease"] else "") \
                         + f" on the {u['channel']} channel" + \
                         {True: ", newer", False: ", not newer"}.get(u["newer"], "")
+            if u.get("image"):
+                line += f"; flash image {u['image']}"
             if u.get("backup"):
                 diff = restore_changes(u.get("differs_from_backup", {}))
                 line += f"; backup {u['backup']}" + (f"; {len(diff)} values differ from it (lab restore "
@@ -1453,6 +1676,8 @@ def cmd_update(bench, args):
                 line += f"; updated, now {u['installed']}"
             elif "file" in u:
                 line += f"; would write {u['file']} over DFU"
+            if u.get("fetched") and not u.get("updated"):
+                line += f"; fetched {u['fetched']}"
             text.append(line)
         else:
             text.append(f"{u['component']}: " + ("rebuilt and flashed" + (", answers" if "verify" in u else "")
@@ -1463,6 +1688,18 @@ def cmd_update(bench, args):
 
 
 def cmd_backup(bench, args):
+    if args.image:
+        if args.name not in bench.components:
+            raise ToolError("lab backup --image needs the NAME of a component in " + bench.path)
+        d = resolve(bench, args.name, usb_devices(), probe=False)
+        if d["state"] != "connected":
+            raise ToolError(f"{args.name} is {d['state']}: {d.get('detail', '')}")
+        dpath = enter_dfu(bench, args.name, d)
+        file = read_flash(bench, args.name, dpath, args.label or "image")
+        back = leave_dfu(bench, args.name, dpath)
+        emit(args, {"component": args.name, "image": file, "size": os.path.getsize(file),
+                    "firmware": back.get("firmware")}, f"{args.name}: {file} ({os.path.getsize(file)} bytes)")
+        return 0
     names = [args.name] if args.name else [n for n in bench.components if "backup" in bench.type(n).get("actions", {})]
     devices, out = usb_devices(), []
     for n in names:
@@ -1483,10 +1720,13 @@ def cmd_backup(bench, args):
 def cmd_restore(bench, args):
     if args.name not in bench.components:
         raise ToolError(f"no component {args.name!r} in {bench.path}")
-    files = backups(bench, args.name)
+    files, images = backups(bench, args.name), backups(bench, args.name, ".flash.bin")
     if args.list:
-        emit(args, {"component": args.name, "backups": files}, "\n".join(files) or f"no backups of {args.name}")
+        emit(args, {"component": args.name, "backups": files, "images": images},
+             "\n".join(files + images) or f"no backups of {args.name}")
         return 0
+    if args.image:
+        return restore_image(bench, args, images)
     action = bench.type(args.name).get("actions", {}).get("restore")
     if not action:
         raise ToolError(f"{args.name} ({bench.components[args.name]['type']}) has no restore action")
@@ -1507,13 +1747,41 @@ def cmd_restore(bench, args):
     return 2 if r.get("failed") or r.get("not_applied") else 0
 
 
+def restore_image(bench, args, images):
+    """lab restore --image: the flash as it was, firmware included, over STM32 DFU."""
+    dfu_type(bench, args.name)
+    path = os.path.abspath(args.file) if args.file else (images[-1] if images else None)
+    if not path:
+        raise ToolError(f"no flash images of {args.name} in {backup_dir(bench, args.name)} (lab backup {args.name} --image)")
+    d = resolve(bench, args.name, usb_devices(), probe=False)
+    if d["state"] != "connected":
+        raise ToolError(f"{args.name} is {d['state']}: {d.get('detail', '')}")
+    out = {"component": args.name, "image": path, "firmware": d.get("firmware"), "yes": args.yes}
+    if not args.yes:
+        emit(args, out, f"{args.name}: would write {path} over DFU (firmware, settings and calibration; "
+                        "lab restore ... --image --yes, only when the user asked)")
+        return 0
+    dpath = enter_dfu(bench, args.name, d)
+    size = flash_layout(dpath)[1]
+    if os.path.getsize(path) != size:
+        leave_dfu(bench, args.name, dpath)
+        raise ToolError(f"{path} has {os.path.getsize(path)} bytes, the flash {size}: not an image of this device")
+    out["before"] = read_flash(bench, args.name, dpath, "before-restore")
+    back = leave_dfu(bench, args.name, dpath, path)
+    out.update(restored=True, firmware=back.get("firmware"))
+    emit(args, out, f"{args.name}: wrote {path}, now firmware {back.get('firmware')}; the flash before it is in {out['before']}")
+    return 0
+
+
 def cmd_run(bench, args):
     if args.name not in bench.components:
         raise ToolError(f"no component {args.name!r} in {bench.path}")
     t = bench.type(args.name)
     if "tool" not in t:
         raise ToolError(f"{args.name} ({bench.components[args.name]['type']}) has no tool")
-    d = resolve(bench, args.name, usb_devices(), probe=False)
+    # a device behind an adapter with a serial in the bench file is asked for it first
+    probe = t.get("identify") == "wiring" and bool(bench.components[args.name].get("serial"))
+    d = resolve(bench, args.name, usb_devices(), probe=probe)
     if d["state"] != "connected":
         raise ToolError(f"{args.name} is {d['state']}: {d.get('detail', '')}")
     run_tool(bench, args.name, d, args.args, capture=False)
@@ -1532,10 +1800,12 @@ EXAMPLES = {
               "lab -j power psu on --yes", "lab -j power psu cycle --off-time 10 --yes"],
     "install": ["lab install", "lab -j install --dry-run", "lab install --uninstall"],
     "update": ["lab update meter", "lab -j update meter --channel prerelease", "lab update psu",
-               "lab -j update meter --yes", "lab update meter --file OpenOSC-Firmware-ZT703S-v0.23.18.OSC --yes"],
-    "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna --label before-cal"],
+               "lab -j update meter --yes", "lab update meter --file OpenOSC-Firmware-ZT703S-v0.23.18.OSC --yes",
+               "lab update tinysa --source web", "lab update nanovna --source source --channel prerelease --fetch"],
+    "backup": ["lab backup", "lab -j backup meter", "lab backup nanovna --label before-cal",
+               "lab -j backup nanovna --image"],
     "restore": ["lab restore meter", "lab -j restore meter --yes", "lab restore meter --list",
-                "lab restore nanovna --file vna.json --yes"],
+                "lab restore nanovna --file vna.json --yes", "lab restore nanovna --image --yes"],
     "run": ["lab run psu -j read", "lab run meter -j dmm -f vdc", "lab run psu -j info"],
     "guide": ["lab guide"],
     "commands": ["lab commands", "lab -j commands"],
@@ -1605,17 +1875,26 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
 
 ## update JSON
   lab update NAME also updates what NAME is reached through (psu: bridge1), first.
-  updates: [{component, method, installed, channel, available, tag, prerelease, newer, asset,
-            url, file, skipped, updated, tool (the tool's own reply), verify}]
-  Without --yes it only checks: nothing is downloaded or flashed. --channel prerelease includes
-  prereleases; --file installs a given file; --force installs a release that is not newer.
-  With --yes it first backs the component up (backup: the file; --no-backup skips it) and after
-  the update compares it with that backup (differs_from_backup: the tool's restore dry run).
+  updates: [{component, method, installed, source, channel, available, tag, prerelease, newer,
+            asset, url, commit, patches, fetched, file, skipped, image, updated,
+            tool (the tool's own reply), verify}]
+  Without --yes it only checks: nothing is flashed (--fetch downloads or builds the file).
+  Sources (the type's [[update.source]]): GitHub releases or a same-API mirror, a web folder
+  (tinySA), a fixed url, or git (builds from source, with patches). Without --source the first
+  that answers is used; git only when there is nothing else. --channel prerelease: prereleases,
+  for git the head of the branch instead of the newest tag. --file installs a given file;
+  --force installs firmware that is not newer.
+  With --yes it first backs the component up (backup: the file; --no-backup skips it), for STM32
+  DFU devices also the whole flash (image), and after the update compares it with that backup
+  (differs_from_backup: the tool's restore dry run).
 
 ## Backups
   lab backup [NAME] runs the tools' backup into ~/.local/share/ai-ee-lab/backups/<bench>/<name>/.
   lab restore NAME lists what differs from the newest backup (--file another, --list all);
   --yes writes it. Restore after an update reset settings, or when the user asks.
+  lab backup NAME --image reads the whole flash of an STM32 DFU device (nanovna, tinysa; the
+  device restarts); lab restore NAME --image --yes writes the newest image back: firmware,
+  settings and calibration as they were (the only way back for NanoVNA calibration data).
 
 ## Workflows
   "what is on the bench?"            lab -j status
@@ -1646,7 +1925,8 @@ Errors: {"error": "..."}, exit code 1. Design and file format: docs/lab.md.
   - lab run passes arguments to the tool unchanged: the tool's own --yes rules apply.
   - lab power on/off/cycle need --yes and switch mains: tell the user and run them only when
     asked. Mains cut by the relay comes back when the bridge stops running (unplugged, PC off).
-  - lab update --yes flashes firmware: only when the user asked for that update.
+  - lab update --yes and lab restore --image --yes flash firmware: only when the user asked for
+    that. lab backup --image restarts the device (DFU) but writes nothing.
   - Before anything that energizes an output, check lab -j show <name> for what is wired to it
     and run lab -j check; do not go ahead past an error without the user.
 """
@@ -1656,8 +1936,9 @@ SKILL_DESCRIPTION = (
     "and switches exist, which are connected or disconnected right now, their serials, ports and "
     "what is permanently wired to what, ground links and ground loops through USB (lab check), "
     "probes clipped on for a session (lab wire), switching a component's mains or power-cycling it "
-    "through the relay or smart plug wired to it (lab power), firmware updates from GitHub releases "
-    "or a mirror (lab update) with a settings and calibration backup first, backup and restore "
+    "through the relay or smart plug wired to it (lab power), firmware updates from GitHub releases, "
+    "a mirror, a web folder or a build from source with patches (lab update) with a settings, "
+    "calibration and flash image backup first, backup and restore "
     "(lab backup, lab restore), and running an instrument's tool "
     "against the right device. Use first when the user asks what is on the bench, what is connected, how "
     "something is wired, whether probing or plugging something in makes a ground loop, before using "
@@ -1769,19 +2050,30 @@ def build_parser():
                      "without --yes only checks the installed and the available version")
     s.add_argument("name")
     s.add_argument("--file", help="install this firmware file instead of the newest release")
+    s.add_argument("--source", help="the type's update source to use, by name (default: the component's source "
+                                    "setting, else the first that answers; a git source builds from source)")
     s.add_argument("--channel", choices=["stable", "prerelease"],
-                   help="release channel (default: the component's channel setting, else stable)")
+                   help="release channel (default: the component's channel setting, else stable); "
+                        "for a git source: the newest tag, or the head of the branch")
     s.add_argument("--force", action="store_true", help="install even when the release is not newer")
+    s.add_argument("--fetch", action="store_true", help="download or build the firmware into the cache, "
+                                                        "without --yes nothing is flashed")
     s.add_argument("--yes", action="store_true", help="download, flash and install (backs up first)")
-    s.add_argument("--no-backup", action="store_true", help="flash without the backup before it")
+    s.add_argument("--no-backup", action="store_true", help="flash without the backups (settings, flash image) before it")
     s = sp("backup", "save a component's settings and calibration with its tool (all that can, without NAME)")
     s.add_argument("name", nargs="?")
     s.add_argument("--label", help="added to the file name, e.g. before-repair")
+    s.add_argument("--image", action="store_true",
+                   help="read the whole flash over STM32 DFU instead (firmware, settings, calibration); "
+                        "the device restarts")
     s = sp("restore", "write a backup back (the newest, or --file); without --yes shows what differs")
     s.add_argument("name")
     s.add_argument("--file", help="a backup file (default: the newest of this component)")
-    s.add_argument("--list", action="store_true", help="list this component's backups")
-    s.add_argument("--yes", action="store_true", help="write the values")
+    s.add_argument("--image", action="store_true",
+                   help="write a flash image back over STM32 DFU (the newest .flash.bin, or --file): "
+                        "firmware, settings and calibration as they were; reads the current flash first")
+    s.add_argument("--list", action="store_true", help="list this component's backups and flash images")
+    s.add_argument("--yes", action="store_true", help="write the values or the image")
     s = sp("run", "run a component's tool against its device: lab run psu -j read")
     s.add_argument("name")
     s.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the tool")

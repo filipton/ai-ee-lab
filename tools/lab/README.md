@@ -26,9 +26,9 @@ file, run `lab install` again.
 | `lab wire add A B [--note TEXT]`, `rm A B`, `list`, `clear` | Temporary wires: a probe clipped on for this session |
 | `lab power NAME status\|on\|off\|cycle [--off-time S] [--yes]` | Mains of NAME through the switches wired upstream of its mains input (below); all but `status` need `--yes` |
 | `lab install [--dry-run] [--uninstall] [--no-skill]` | A command per component, builds, the `lab-bench` skill (below); exit 2 when something was refused |
-| `lab update NAME [--channel stable\|prerelease] [--file F] [--force] [--yes]` | Firmware of NAME and of what it is reached through; without `--yes` a version check (docs/lab.md, Updates) |
-| `lab backup [NAME] [--label L]` | Settings and calibration of NAME (or of every component that can) through its tool, into `~/.local/share/ai-ee-lab/backups/<bench>/<name>/` |
-| `lab restore NAME [--file F] [--list] [--yes]` | What differs from the newest backup (or F); `--yes` writes it back |
+| `lab update NAME [--source S] [--channel stable\|prerelease] [--file F] [--fetch] [--force] [--yes]` | Firmware of NAME and of what it is reached through; without `--yes` a version check, `--fetch` downloads or builds the file (docs/lab.md, Updates) |
+| `lab backup [NAME] [--label L] [--image]` | Settings and calibration of NAME (or of every component that can) through its tool, into `~/.local/share/ai-ee-lab/backups/<bench>/<name>/`; `--image` reads the whole flash of an STM32 DFU device (it restarts) |
+| `lab restore NAME [--file F] [--image] [--list] [--yes]` | What differs from the newest backup (or F); `--yes` writes it back; `--image --yes` writes the newest flash image back over DFU |
 | `lab run NAME ARGS...` | Runs the component's tool against its device: `lab run psu -j read` -> `kq -p <port> -j read` |
 | `lab guide`, `lab -j commands`, `lab skill` | Agent interface, as in every tool |
 
@@ -151,10 +151,25 @@ left alone. `--uninstall` removes the component commands and the skill.
 
 Methods (`[update] method`): `rp2040-uf2` (the bridge, built from the repo), `tool` (the ZT-703S:
 `zt update FILE`), `stm32-dfu` (NanoVNA, tinySA: the tool's `reset --dfu`, then `dfu-util`).
-Firmware comes from `--file` or the type's `[update.source]` (GitHub releases API or a mirror with
-the same API, asset regex, channel `stable` or `prerelease`), cached in
-`~/.cache/ai-ee-lab/firmware`. Bench settings per component: `channel`, `mirror` (API base URL).
-Needs: picotool (rp2040-uf2), dfu-util (stm32-dfu), the Pico SDK for the bridge build.
+Firmware comes from `--file` or the type's sources (`[[update.source]]`, tried in order, or the
+one `--source` names): GitHub releases or a mirror with the same API (`repo`), a fixed `url`, a
+web folder (`index`: the tinySA's), or a build from a git repo (`git`, with `patches` applied
+before the build), on the channel `stable` or `prerelease`; cached in `~/.cache/ai-ee-lab/firmware`.
+Bench settings per component: `channel`, `source`, `mirror` (API base URL), `patches` (paths
+relative to the bench file, or URLs). Needs: picotool (rp2040-uf2), dfu-util (stm32-dfu), the Pico
+SDK for the bridge build, git, make and arm-none-eabi-gcc for the NanoVNA and tinySA builds.
+
+```toml
+[nanovna]
+type = "nanovna"
+source = "source"                        # build NanoVNA-D from git instead of its releases
+channel = "prerelease"                   # the head of master, not the newest tag
+patches = ["patches/nanovna-menu.patch"] # applied with git apply before make
+```
+
+An `stm32-dfu` update reads the whole flash into a `.flash.bin` image first (firmware, settings,
+calibration); `lab restore NAME --image --yes` writes it back, after reading the flash as it is
+then into another image. `lab backup NAME --image` reads one without an update.
 
 With `--yes`, a component whose type has a `backup` action is backed up before it is flashed
 (`--no-backup` skips it); after the update lab runs the tool's restore dry run against that backup
@@ -164,9 +179,11 @@ for what it saves and what it cannot write back).
 
 ## status states
 
-`connected`, `disconnected`, `not answering` (adapter present, device silent), `ambiguous`
-(several devices match), `mismatch` (the device reports another serial), `error` (a broken
-bench entry, e.g. an unset `${VAR}`), and a switch's own `on` / `off`.
+`connected`, `disconnected`, `not answering` (adapter present, device silent or its port held by
+another program), `ambiguous` (several devices match), `mismatch` (the device reports another
+serial than its USB serial, or than the `serial` in the bench file for a device reached through
+wiring; `lab run` then checks it and refuses), `error` (a broken bench entry, e.g. an unset
+`${VAR}`), and a switch's own `on` / `off`.
 
 ## Tested
 
@@ -176,9 +193,12 @@ bridge1 and the ZT-703S by serial, plug3 on with 1.0 W), `-j status`, `status NA
 with a wrong serial (`disconnected`, also for the supply behind it), an adapter type with nothing
 plugged in, an unset `${VAR}` (`error` for that entry only), an unknown type and a wire to a
 missing component (refused with the reason); `replugged` after rebooting the bridge (1200 baud,
-`picotool reboot`), cleared on the next status. Not tested: `ambiguous`, `mismatch`, `not
-answering` with real devices; `ambiguous` with simulated device lists (two NanoVNAs with serial
-400, two tinySAs with one serial: "unplug all but one").
+`picotool reboot`), cleared on the next status. `not answering`: the supply with plug3 off, and
+with the bridge's port held open (exclusive) by another process (kq says the port is in use).
+`mismatch`, simulated (the supply reports no serial): a scratch bench with `serial = "PSU-A"` on
+psu and kq's info replaced to report `PSU-B`: `status` reports it, `lab run psu` refuses with
+exit 1, a matching serial runs. Not tested with real devices: `ambiguous`; with simulated device
+lists (two NanoVNAs with serial 400, two tinySAs with one serial: "unplug all but one").
 
 nanovna and tinysa, 2026-12-06: `detect --write` added `tinysa` by serial and `nanovna` without
 one (its serial is the shared "400"); the tinySA, which has the NanoVNA's USB ID, does not count
@@ -201,18 +221,30 @@ Assistant unreachable (`mains: unknown` with the reason); `power meter` and `pow
 refused (no mains input of their own); `cycle --yes` through plug3 (supply answered about 1 s
 after mains on, output off), `off --yes` (supply `not answering` in `status`), `on --yes`
 (answers, firmware U4.0, output off). Not tested: switching through the relay (no relay module
-fitted).
+fitted). `kq relay 1 --yes` on bridge1 (energized) left the supply answering for 4 s, then
+`relay 0`: the relay module is not fitted, so the bench file keeps plug3 wired to psu.mains.
 
 `update`, 2026-12-06, checks only (nothing flashed): meter 0.23.17 against the stable and the
 prerelease channel of bve/OpenOSC (0.23.18, newer); `--file` with a 0.22.21 package (zt's check:
 Recovery installs on request); nanovna 1.2.50 against DiSlord/NanoVNA-D (1.2.46, not newer);
-tinysa without a source (refused, asks for `--file`), a non-.bin file refused; psu (plan for
+a non-.bin file refused; psu (plan for
 bridge1); a mirror without the repo (HTTP 404 reported) and an asset regex no release matches.
 Then with `--yes`: `lab update psu --yes` rebuilt and flashed bridge1 (3 s; `relay` answered,
 `status` reported it replugged, the supply answered through it); `lab update meter --yes` installed
 OpenOSC 0.23.18 from the stable release with a backup first, and the comparison afterwards found
-no difference. Not flashed: nanovna and tinysa run builds newer than any release (an update
-would be a downgrade). Not tested: a DFU write.
+no difference.
+
+Sources and DFU, 2026-12-06: tinysa against its web folder (v1.4-345-gf38c7d7 on stable and
+prerelease, the beta/ folder holds v1.3-315, not newer); `--source nope` refused with the names;
+git sources: NanoVNA-D stable 1.2.46 (newest tag), prerelease 1.2.52 (main.c at master, newer than
+the installed 1.2.50), tinySA prerelease v1.4-345-gf38c7d7; `--fetch` built both (4 s and 11 s with
+make -j) and downloaded the web .bin; a patch from the component's `patches` applied (cached under
+its hash), a file that is not a patch refused. `backup nanovna --image` (131072 bytes, back in
+6 s); `restore nanovna --image --yes` wrote it back (33 s) and the image read before it was
+identical; `update nanovna --source source --channel prerelease --yes` flashed 1.2.52 (30 s) with a
+backup and an image first: calibration arrays and settings identical afterwards. `update tinysa
+--force --yes` wrote the web build over DFU (33 s), settings kept; the image read before it held the
+web build byte for byte.
 
 `backup` and `restore`, 2026-12-06: `lab backup` for meter, tinysa and nanovna; `restore` dry
 runs for each; `lab restore meter --yes` after changing two values; `restore psu` refused (no

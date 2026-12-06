@@ -20,6 +20,7 @@ Run 'kq <command> -h' for the options and examples of each command.
 """
 import argparse
 import csv
+import errno
 import json
 import math
 import os
@@ -71,6 +72,10 @@ NUDGE_ADDRESS = "002"
 
 class ToolError(Exception):
     """Expected failures: printed as 'kq: msg' (or {"error": msg} with -j), exit 1."""
+
+
+class PortBusy(ToolError):
+    pass
 
 
 SI = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0,
@@ -220,6 +225,10 @@ class Device:
                 try:
                     self._connect(port)
                     return
+                except PortBusy:
+                    if self.want_port:
+                        raise
+                    errors.append(f"{port}: in use by another program")
                 except ToolError as e:
                     errors.append(f"{port}: {e}")
             if time.time() >= end:
@@ -227,6 +236,8 @@ class Device:
             time.sleep(0.5)
         if not ports:
             raise ToolError("no USB-UART adapter found (check USB, or pass --port)")
+        if all(e.endswith(": in use by another program") for e in errors):
+            raise ToolError("no supply answered: " + "; ".join(errors) + " (close the other program)")
         raise ToolError("no supply answered: " + "; ".join(errors)
                         + " (check GND/TX/RX wiring and that the supply is on; a supply whose "
                         "UART locked up answers again after a mains power cycle: lab power NAME cycle --yes)")
@@ -235,6 +246,8 @@ class Device:
         try:
             self.s = serial.Serial(port, BAUD, timeout=0.05, exclusive=True)
         except serial.SerialException as e:
+            if e.errno in (errno.EAGAIN, errno.EBUSY):
+                raise PortBusy(f"{port} is in use by another program (another kq, lab or a serial terminal?)") from e
             raise ToolError(f"cannot open ({e})") from e
         self.s.reset_input_buffer()
         if not self.identify:
